@@ -1,5 +1,11 @@
 # @sakiori/cutwater-bin-linux-x64
 
+## 0.2.1
+
+### Patch Changes
+
+- cutwater is built with serde_json 1.0.157 and url 2.5.9, which fix the advisories RUSTSEC-2026-0649, RUSTSEC-2026-0650 and RUSTSEC-2026-0659 of serde_json and RUSTSEC-2026-0592 of url.
+
 ## 0.2.0
 
 ### Minor Changes
