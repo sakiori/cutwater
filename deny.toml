@@ -22,6 +22,10 @@ all-features = true
 unmaintained = "all"
 unsound = "all"
 yanked = "deny"
+# An advisory is accepted only where no release fixes it, with its reason.
+ignore = [
+    { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained, with no known vulnerability; it comes only through gitlab, the GitLab API client, whose every release, up to 0.1906.1, requires it" },
+]
 
 [licenses]
 # The licenses of the dependency tree, all compatible with the MIT license of

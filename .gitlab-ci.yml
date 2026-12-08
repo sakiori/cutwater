@@ -36,16 +36,16 @@
 # .gitlab/verdaccio. Jobs run on one of the group's x86_64 Linux runners,
 # except the macOS builds and cutwater-publish: a pipeline that GitLab runs
 # for a protected ref, the default branch's and the release merge request's
-# where the project gives it protected runners, on the one tagged
-# sakiori-oss-linux-protected, which takes protected refs only, the merge
-# queue's other pipelines, which sakiori-merge starts for a head it rebased,
-# on the unprotected one tagged sakiori-oss-queue, and every other pipeline,
-# the other merge request pipelines among them, on the one tagged
-# sakiori-oss-linux. Apple's SDK may be used only on Apple hardware,
-# so the macOS targets build natively on the group's Apple silicon runner,
-# tagged sakiori-oss-macos, which takes jobs of protected refs only and runs
-# each in a disposable macOS virtual machine. npm's trusted publishing works
-# only on GitLab.com's shared runners, so cutwater-publish runs there.
+# where the project gives it protected runners, on the one tagged linux,
+# which takes protected refs only, the merge queue's other pipelines, which
+# sakiori-merge starts for a head it rebased, on the unprotected one tagged
+# linux-queue, and every other pipeline, the other merge request pipelines
+# among them, on the one tagged linux-check. Apple's SDK may be used only on
+# Apple hardware, so the macOS targets build natively on the group's Apple
+# silicon runner, tagged sakiori-oss-macos, which takes jobs of protected refs
+# only and runs each in a disposable macOS virtual machine. npm's trusted
+# publishing works only on GitLab.com's shared runners, so cutwater-publish
+# runs there.
 
 workflow:
   rules:
@@ -64,17 +64,17 @@ workflow:
     # hold credentials, so each of its jobs clones a fresh working copy.
     - if: $CI_COMMIT_REF_PROTECTED == "true"
       variables:
-        LINUX_RUNNER: sakiori-oss-linux-protected
+        LINUX_RUNNER: linux
         GIT_STRATEGY: clone
     # The merge queue's pipeline, of a head the queue rebased and lands on
     # success, runs on slots no other pipeline takes, so a landing never waits
     # behind other merge requests' checks.
     - if: $CI_PIPELINE_SOURCE == "merge_request_event" && $GITLAB_USER_LOGIN == "sakiori-merge"
       variables:
-        LINUX_RUNNER: sakiori-oss-queue
+        LINUX_RUNNER: linux-queue
     - if: $CI_PIPELINE_SOURCE == "merge_request_event" || $CI_COMMIT_BRANCH
       variables:
-        LINUX_RUNNER: sakiori-oss-linux
+        LINUX_RUNNER: linux-check
   # A newer commit never cancels a pipeline: the release commit's pipeline is
   # the only one that publishes its release.
   auto_cancel:
