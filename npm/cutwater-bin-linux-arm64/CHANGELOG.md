@@ -1,5 +1,15 @@
 # @sakiori/cutwater-bin-linux-arm64
 
+## 0.3.0
+
+### Minor Changes
+
+- A unit names the files it is built from beyond those it ships, such as sources outside its folder, with `built-from` patterns relative to the repository root, in the syntax of `shipped`. A change to them needs a changeset for the unit in `check`, and `add` preselects the unit, as for a change to its shipped files; the unit neither packs nor publishes them.
+
+### Patch Changes
+
+- cutwater is built with serde_json 1.0.157 and url 2.5.9, which fix the advisories RUSTSEC-2026-0649, RUSTSEC-2026-0650 and RUSTSEC-2026-0659 of serde_json and RUSTSEC-2026-0592 of url.
+
 ## 0.2.0
 
 ### Minor Changes
