@@ -63,7 +63,8 @@ fn known_units(repo: &Repository) -> String {
 }
 
 /// Asks for the units, their bumps and the entry, preselecting the units
-/// whose shipped files differ from the merge base with the default branch.
+/// whose shipped files, or files they are built from, differ from the merge
+/// base with the default branch.
 fn ask(repo: &Repository) -> Result<(Vec<(String, Bump)>, String)> {
     let units: Vec<_> = repo.units.iter().collect();
     if units.is_empty() {
@@ -81,7 +82,7 @@ fn ask(repo: &Repository) -> Result<(Vec<(String, Bump)>, String)> {
     };
     let preselected: Vec<bool> = units
         .iter()
-        .map(|unit| changed.iter().any(|file| unit.ships(&file.path)))
+        .map(|unit| changed.iter().any(|file| unit.changed_by(&file.path)))
         .collect();
     let items: Vec<String> = units
         .iter()

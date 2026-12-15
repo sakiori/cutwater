@@ -1,8 +1,8 @@
-//! `check`: the merge request rule. A change to a unit's shipped files needs
-//! a changeset that the merge request adds or edits and that names the unit
-//! or a member of its fixed group, or an empty changeset the merge request
-//! adds. Edits and deletions of other merge requests' pending changesets are
-//! listed for the reviewers.
+//! `check`: the merge request rule. A change to a unit's shipped files, or
+//! files it is built from, needs a changeset that the merge request adds or
+//! edits and that names the unit or a member of its fixed group, or an empty
+//! changeset the merge request adds. Edits and deletions of other merge
+//! requests' pending changesets are listed for the reviewers.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::process::ExitCode;
@@ -198,7 +198,8 @@ pub struct Report {
     /// The merge request's edits and deletions of changesets pending in the
     /// base.
     pub corrections: Vec<Correction>,
-    /// The units whose shipped files changed, by name.
+    /// The units whose shipped files, or files they are built from, changed,
+    /// by name.
     pub units: Vec<ChangedUnit>,
     /// How the merge request changes the existing version manifest, which
     /// only `version` writes; `None` when it does not, or creates it.
@@ -225,7 +226,7 @@ pub struct Correction {
     pub after: Option<BTreeMap<String, String>>,
 }
 
-/// A unit whose shipped files changed.
+/// A unit whose shipped files, or files it is built from, changed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChangedUnit {
     pub name: String,
@@ -280,7 +281,7 @@ pub fn evaluate(
         .filter_map(|unit| {
             let files: Vec<String> = changed
                 .iter()
-                .filter(|file| unit.ships(&file.path))
+                .filter(|file| unit.changed_by(&file.path))
                 .map(|file| file.path.clone())
                 .collect();
             if files.is_empty() {
@@ -346,7 +347,7 @@ fn print(report: &Report) -> std::io::Result<()> {
         }
     }
     if report.units.is_empty() {
-        crate::outln!("No unit's shipped files changed.")?;
+        crate::outln!("No unit's files changed.")?;
     }
     if let Some(status) = report.manifest_change {
         let what = if status == Status::Deleted {
@@ -364,7 +365,7 @@ fn print(report: &Report) -> std::io::Result<()> {
         return Ok(());
     }
     eprintln!(
-        "error: these units' shipped files changed, but no changeset of this merge request \
+        "error: these units' files changed, but no changeset of this merge request \
          names them:"
     );
     for unit in report.units.iter().filter(|unit| unit.covered_by.is_none()) {

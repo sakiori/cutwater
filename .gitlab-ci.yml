@@ -238,7 +238,7 @@ test-git:
       if [ ! -x "$prefix/bin/git" ]; then
         src=$(mktemp -d)
         curl --fail --silent --show-error --location --proto '=https' --output "$src/git.tar.xz" \
-          "https://mirrors.edge.kernel.org/pub/software/scm/git/git-$GIT_VERSION.tar.xz"
+          "https://www.kernel.org/pub/software/scm/git/git-$GIT_VERSION.tar.xz"
         echo "$GIT_SHA256  $src/git.tar.xz" | sha256sum --check --strict -
         tar -C "$src" -xJf "$src/git.tar.xz"
         make -C "$src/git-$GIT_VERSION" -j"$(nproc)" prefix="$prefix" \

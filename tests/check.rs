@@ -117,7 +117,7 @@ fn files_outside_the_shipped_patterns_need_no_changeset() {
         .args(["check", "--base", "main"])
         .assert()
         .success()
-        .stdout(contains("No unit's shipped files changed."));
+        .stdout(contains("No unit's files changed."));
 }
 
 #[test]
@@ -422,6 +422,63 @@ fn change_to_a_nested_unit_ships_only_that_unit() {
             .stdout(contains("core: .changeset/core.md"))
             .stdout(contains("app:").not());
     }
+}
+
+#[test]
+fn change_to_a_file_a_unit_is_built_from_needs_its_changeset() {
+    let repo = Repo::with(
+        "[npm]\ndiscover = true\n\
+         [[unit]]\nname = \"@acme/node\"\n\
+         built-from = [\"/crates/core/\", \"!/crates/core/benches/\", \"/.changeset/\"]\n",
+        &[
+            ("package.json", r#"{"name": "acme", "private": true}"#),
+            ("pnpm-workspace.yaml", "packages:\n  - packages/*\n"),
+            (
+                "packages/node/package.json",
+                r#"{"name": "@acme/node", "version": "1.0.0"}"#,
+            ),
+            (
+                "packages/web/package.json",
+                r#"{"name": "@acme/web", "version": "1.0.0"}"#,
+            ),
+            ("crates/core/src/lib.rs", "\n"),
+            ("crates/core/benches/speed.rs", "\n"),
+        ],
+    );
+    repo.git(&["checkout", "--quiet", "-b", "feature"]);
+    repo.write("crates/core/benches/speed.rs", "fn speed() {}\n");
+    repo.write(
+        ".changeset/web.md",
+        &changeset(&[("@acme/web", "patch")], "Fix the web package."),
+    );
+    repo.commit("excluded and tool files");
+    repo.cutwater()
+        .args(["check", "--base", "main"])
+        .assert()
+        .success()
+        .stdout(contains("No unit's files changed."));
+
+    repo.git(&["reset", "--quiet", "--hard", "main"]);
+    repo.write("crates/core/src/lib.rs", "pub fn core() {}\n");
+    repo.commit("change core");
+    repo.cutwater()
+        .args(["check", "--base", "main"])
+        .assert()
+        .code(1)
+        .stderr(contains(
+            "  @acme/node (packages/node):\n    crates/core/src/lib.rs\n",
+        ));
+
+    repo.write(
+        ".changeset/node.md",
+        &changeset(&[("@acme/node", "patch")], "Speed the core up."),
+    );
+    repo.commit("changeset for node");
+    repo.cutwater()
+        .args(["check", "--base", "main"])
+        .assert()
+        .success()
+        .stdout(contains("@acme/node: .changeset/node.md"));
 }
 
 /// `main` gains a release commit after `feature` branched off: it changes

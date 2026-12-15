@@ -268,6 +268,16 @@
             "type": "string"
           }
         },
+        "built-from": {
+          "description": "Patterns of the files the unit is built from beyond those it ships,\nsuch as sources outside its path, relative to the repository root,\nin the syntax of `shipped`; a pattern starting with `/` is anchored\nat the root. A change to a file they select changes the unit as a\nchange to a shipped file does, even when other units ship it or are\nbuilt from it too; the unit neither packs nor publishes these files.\nWithout a pattern that includes, they select nothing, and an\nexclusion takes no file away from those the unit ships. Changes to\n`.changeset/` and `.cutwater/` never count.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        },
         "name": {
           "description": "The unit's name, unique in the repository: for a discovered unit, its\npackage's name.",
           "type": "string"

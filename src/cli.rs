@@ -27,8 +27,8 @@ enum Command {
     /// entry for the release notes. Without arguments, asks in the terminal.
     Add(AddArgs),
     /// Check that a merge request carries a changeset for every unit whose
-    /// shipped files it changes, list its edits of other merge requests'
-    /// pending changesets, and check that the units' files hold the
+    /// shipped files, or files it is built from, it changes, list its edits
+    /// of other merge requests' pending changesets, and check that the units' files hold the
     /// versions of the manifest.
     Check(CheckArgs),
     /// List the pending changesets and the releases they make: each unit's

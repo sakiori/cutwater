@@ -206,6 +206,16 @@ pub struct UnitSettings {
     /// say, a unit never ships the files of units nested under it, nor
     /// `.changeset/` or `.cutwater/`.
     pub shipped: Option<Vec<String>>,
+    /// Patterns of the files the unit is built from beyond those it ships,
+    /// such as sources outside its path, relative to the repository root,
+    /// in the syntax of `shipped`; a pattern starting with `/` is anchored
+    /// at the root. A change to a file they select changes the unit as a
+    /// change to a shipped file does, even when other units ship it or are
+    /// built from it too; the unit neither packs nor publishes these files.
+    /// Without a pattern that includes, they select nothing, and an
+    /// exclusion takes no file away from those the unit ships. Changes to
+    /// `.changeset/` and `.cutwater/` never count.
+    pub built_from: Option<Vec<String>>,
     /// The template of the unit's release tags, with the placeholders
     /// `{unit}` and `{version}`. Default: the `tag` of the unit's adapter. A
     /// member of a fixed group takes the group's tags and sets none.

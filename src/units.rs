@@ -24,6 +24,9 @@ pub struct Unit {
     pub path: String,
     pub adapter: AdapterKind,
     shipped: Shipped,
+    /// The patterns, relative to the repository root, of the files the unit
+    /// is built from beyond those it ships.
+    built_from: Patterns,
     /// The template of the unit's own tags; `None` for a member of a fixed
     /// group, which takes the group's.
     pub tag: Option<TagTemplate>,
@@ -35,19 +38,74 @@ pub struct Unit {
     pub assets: Vec<String>,
 }
 
-/// The shipped-file patterns of a unit, gitignore-style: a pattern applies
-/// to the files and directories it matches, and a directory's match to
-/// everything under it; `!` excludes, and of the patterns that apply to a
-/// file or any directory above it, the last one decides. Whatever they
-/// decide, the files of units nested under the unit are never its own.
+/// Gitignore-style patterns: a pattern applies to the files and directories
+/// it matches, and a directory's match to everything under it; `!`
+/// excludes, and of the patterns that apply to a file or any directory above
+/// it, the last one decides.
 #[derive(Debug, Clone)]
-struct Shipped {
-    patterns: Gitignore,
+struct Patterns {
+    matcher: Gitignore,
     /// The patterns by their text, for their order.
     order: HashMap<String, usize>,
-    /// Whether a pattern includes; without one, every file under the unit's
-    /// path is shipped unless a pattern excludes it.
+    /// Whether a pattern includes.
     includes: bool,
+}
+
+impl Patterns {
+    fn parse(patterns: &[String]) -> Result<Self, String> {
+        let mut builder = GitignoreBuilder::new(".");
+        let mut order = HashMap::new();
+        let mut includes = false;
+        for (index, pattern) in patterns.iter().enumerate() {
+            builder
+                .add_line(None, pattern)
+                .map_err(|err| format!("`{pattern}`: {err}"))?;
+            // The text the matcher keeps as the pattern's original.
+            let text = if pattern.ends_with("\\ ") {
+                pattern.as_str()
+            } else {
+                pattern.trim_end()
+            };
+            if text.is_empty() || text.starts_with('#') {
+                continue;
+            }
+            order.insert(text.to_string(), index);
+            includes |= !text.starts_with('!');
+        }
+        Ok(Patterns {
+            matcher: builder.build().map_err(|err| err.to_string())?,
+            order,
+            includes,
+        })
+    }
+
+    /// Whether the last pattern that applies to `relative` includes it;
+    /// `None` when none applies.
+    fn decide(&self, relative: &str) -> Option<bool> {
+        let path = Path::new(relative);
+        std::iter::once((path, false))
+            .chain(path.ancestors().skip(1).map(|dir| (dir, true)))
+            .filter(|(dir, _)| !dir.as_os_str().is_empty())
+            .filter_map(|(candidate, is_dir)| {
+                let glob = match self.matcher.matched(candidate, is_dir) {
+                    Match::None => return None,
+                    Match::Ignore(glob) | Match::Whitelist(glob) => glob,
+                };
+                let order = self.order.get(glob.original()).copied().unwrap_or_default();
+                Some((order, !glob.is_whitelist()))
+            })
+            .max_by_key(|(order, _)| *order)
+            .map(|(_, included)| included)
+    }
+}
+
+/// The shipped-file patterns of a unit. Without an including pattern, every
+/// file under the unit's path is shipped unless a pattern excludes it.
+/// Whatever they decide, the files of units nested under the unit are never
+/// its own.
+#[derive(Debug, Clone)]
+struct Shipped {
+    patterns: Patterns,
     /// The paths, relative to the unit's path, of the units nested under it.
     nested: Vec<String>,
 }
@@ -59,32 +117,25 @@ impl Shipped {
                 .strip_prefix(nested.as_str())
                 .is_some_and(|rest| rest.starts_with('/'))
         });
-        if nested {
-            return false;
-        }
-        let path = Path::new(relative);
-        let decision = std::iter::once((path, false))
-            .chain(path.ancestors().skip(1).map(|dir| (dir, true)))
-            .filter(|(dir, _)| !dir.as_os_str().is_empty())
-            .filter_map(|(candidate, is_dir)| {
-                let glob = match self.patterns.matched(candidate, is_dir) {
-                    Match::None => return None,
-                    Match::Ignore(glob) | Match::Whitelist(glob) => glob,
-                };
-                let order = self.order.get(glob.original()).copied().unwrap_or_default();
-                Some((order, !glob.is_whitelist()))
-            })
-            .max_by_key(|(order, _)| *order)
-            .map(|(_, included)| included);
-        decision.unwrap_or(!self.includes)
+        !nested
+            && self
+                .patterns
+                .decide(relative)
+                .unwrap_or(!self.patterns.includes)
     }
+}
+
+/// Whether `file`, relative to the repository root, is one of the tool's own
+/// files, which count for no unit.
+fn is_tool_file(file: &str) -> bool {
+    TOOL_DIRS.iter().any(|dir| file.starts_with(dir))
 }
 
 impl Unit {
     /// Whether the unit ships the file at `file`, relative to the repository
     /// root.
     pub fn ships(&self, file: &str) -> bool {
-        if TOOL_DIRS.iter().any(|dir| file.starts_with(dir)) {
+        if is_tool_file(file) {
             return false;
         }
         let relative = if self.path == "." {
@@ -99,6 +150,12 @@ impl Unit {
             }
         };
         self.shipped.ships(relative)
+    }
+
+    /// Whether a change to the file at `file`, relative to the repository
+    /// root, changes the unit: the unit ships it or is built from it.
+    pub fn changed_by(&self, file: &str) -> bool {
+        self.ships(file) || (!is_tool_file(file) && self.built_from.decide(file) == Some(true))
     }
 }
 
@@ -265,11 +322,25 @@ impl Units {
                     }
                 }
             };
-            let shipped = match shipped(settings.and_then(|s| s.shipped.as_deref())) {
-                Ok(shipped) => shipped,
+            let shipped = settings.and_then(|s| s.shipped.as_deref());
+            let shipped = match Patterns::parse(shipped.unwrap_or_default()) {
+                Ok(patterns) => Shipped {
+                    patterns,
+                    nested: Vec::new(),
+                },
                 Err(problem) => {
                     problems.push(format!(
                         "{CONFIG_FILE}: the `shipped` patterns of unit `{name}`: {problem}"
+                    ));
+                    continue;
+                }
+            };
+            let built_from = settings.and_then(|s| s.built_from.as_deref());
+            let built_from = match Patterns::parse(built_from.unwrap_or_default()) {
+                Ok(patterns) => patterns,
+                Err(problem) => {
+                    problems.push(format!(
+                        "{CONFIG_FILE}: the `built-from` patterns of unit `{name}`: {problem}"
                     ));
                     continue;
                 }
@@ -301,6 +372,7 @@ impl Units {
                 path: candidate.path.clone(),
                 adapter: candidate.adapter,
                 shipped,
+                built_from,
                 tag,
                 registry_name,
                 assets,
@@ -530,34 +602,6 @@ fn nested_under(outer: &str, path: &str) -> Option<String> {
     path.strip_prefix(outer)?
         .strip_prefix('/')
         .map(str::to_string)
-}
-
-fn shipped(patterns: Option<&[String]>) -> Result<Shipped, String> {
-    let mut builder = GitignoreBuilder::new(".");
-    let mut order = HashMap::new();
-    let mut includes = false;
-    for (index, pattern) in patterns.unwrap_or_default().iter().enumerate() {
-        builder
-            .add_line(None, pattern)
-            .map_err(|err| format!("`{pattern}`: {err}"))?;
-        // The text the matcher keeps as the pattern's original.
-        let text = if pattern.ends_with("\\ ") {
-            pattern.as_str()
-        } else {
-            pattern.trim_end()
-        };
-        if text.is_empty() || text.starts_with('#') {
-            continue;
-        }
-        order.insert(text.to_string(), index);
-        includes |= !text.starts_with('!');
-    }
-    Ok(Shipped {
-        patterns: builder.build().map_err(|err| err.to_string())?,
-        order,
-        includes,
-        nested: Vec::new(),
-    })
 }
 
 /// A unit's path as the configuration gives it, made relative to the root
@@ -1041,5 +1085,87 @@ mod tests {
         assert!(tool.ships("src/main.rs"));
         assert!(!tool.ships(".changeset/brave-lions-dance.md"));
         assert!(!tool.ships(".cutwater/config.toml"));
+    }
+
+    #[test]
+    fn built_from_files_change_the_unit_without_being_shipped() {
+        let root = repo(&["packages/node", "packages/browser", "crates/core"]);
+        let units = resolve(
+            root.path(),
+            "[[unit]]\nname = \"node\"\npath = \"packages/node\"\nadapter = \"npm\"\n\
+             built-from = [\"/crates/core/\", \"!/crates/core/benches/\", \"/Cargo.lock\", \
+             \"*.md\", \"/.cutwater/\"]\n\
+             [[unit]]\nname = \"browser\"\npath = \"packages/browser\"\nadapter = \"npm\"\n\
+             built-from = [\"/crates/core/src/\"]\n\
+             [[unit]]\nname = \"core\"\npath = \"crates/core\"\nadapter = \"cargo\"\n",
+        )
+        .unwrap();
+        let node = units.get("node").unwrap();
+        assert!(node.changed_by("crates/core/src/lib.rs"));
+        assert!(!node.ships("crates/core/src/lib.rs"));
+        assert!(node.changed_by("packages/node/index.ts"));
+        assert!(node.changed_by("Cargo.lock") && !node.changed_by("tools/Cargo.lock"));
+        assert!(!node.changed_by("crates/core/benches/speed.rs"));
+        assert!(
+            node.changed_by("crates/core/benches/notes.md"),
+            "the later pattern decides"
+        );
+        assert!(!node.changed_by("crates/other/src/lib.rs"));
+        assert!(!node.changed_by(".changeset/brave-lions-dance.md"));
+        assert!(!node.changed_by(".cutwater/config.toml"));
+
+        let browser = units.get("browser").unwrap();
+        assert!(browser.changed_by("crates/core/src/lib.rs"));
+        assert!(!browser.changed_by("crates/core/Cargo.toml"));
+        let core = units.get("core").unwrap();
+        assert!(core.ships("crates/core/src/lib.rs"));
+        assert!(!core.changed_by("packages/node/index.ts"));
+    }
+
+    #[test]
+    fn exclusions_alone_build_a_unit_from_nothing_more() {
+        let root = repo(&["packages/node"]);
+        let units = resolve(
+            root.path(),
+            "[[unit]]\nname = \"node\"\npath = \"packages/node\"\nadapter = \"npm\"\n\
+             built-from = [\"!/crates/\"]\n",
+        )
+        .unwrap();
+        let node = units.get("node").unwrap();
+        assert!(node.changed_by("packages/node/index.ts"));
+        assert!(!node.changed_by("crates/core/src/lib.rs"));
+        assert!(!node.changed_by("README.md"));
+    }
+
+    #[test]
+    fn discovered_unit_takes_built_from_patterns() {
+        let root = repo(&[]);
+        write(
+            root.path(),
+            "package.json",
+            r#"{"private": true, "workspaces": ["packages/*"]}"#,
+        );
+        write(
+            root.path(),
+            "packages/api/package.json",
+            r#"{"name": "@acme/api"}"#,
+        );
+        let units = resolve(
+            root.path(),
+            "[npm]\ndiscover = true\n\
+             [[unit]]\nname = \"@acme/api\"\nbuilt-from = [\"/schema/\"]\n",
+        )
+        .unwrap();
+        let api = units.get("@acme/api").unwrap();
+        assert!(api.changed_by("schema/api.json") && !api.ships("schema/api.json"));
+        let message = error(
+            root.path(),
+            "[npm]\ndiscover = true\n\
+             [[unit]]\nname = \"@acme/api\"\nbuilt-from = [\"/schema/{a\"]\n",
+        );
+        assert!(
+            message.contains("the `built-from` patterns of unit `@acme/api`: `/schema/{a`"),
+            "{message}"
+        );
     }
 }
