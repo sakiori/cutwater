@@ -46,6 +46,15 @@
 # only and runs each in a disposable macOS virtual machine. npm's trusted
 # publishing works only on GitLab.com's shared runners, so cutwater-publish
 # runs there.
+#
+# The jobs that check a change and compile Rust compile through kache, the
+# compile cache that the group's Linux runners configure for every job. The
+# merge request pipelines on the unprotected runners read and write one cache
+# that the merge requests of all the group's projects share. The protected
+# runner has a cache of its own, which only the pipelines of protected refs
+# that run these jobs fill: the release merge request's and those started by
+# hand, so it stays mostly empty. The jobs that build or publish a release,
+# the tool job among them, compile without it.
 
 workflow:
   rules:
@@ -126,7 +135,8 @@ default:
     - $LINUX_RUNNER
 
 # The jobs that check a change: in merge request pipelines and pipelines
-# started by hand.
+# started by hand. The runner's cache keeps Cargo's downloads; kache keeps
+# what they compile.
 .check:
   needs: []
   rules:
@@ -139,7 +149,25 @@ default:
     paths:
       - .cargo/registry/index
       - .cargo/registry/cache
-      - target/
+
+# Compiles through kache, which the runner configures by KACHE_CONFIG and
+# AWS_SHARED_CREDENTIALS_FILE. Its local store stays out of every runner
+# cache. The daemon uploads what the job compiled; stopping it at the end,
+# passed or failed, sends what is still queued, and its stats show the hit
+# rate in the log. after_script runs in a new shell, so it sets PATH again;
+# neither step fails the job, and the stop gives up after a minute, well
+# within after_script's limit of five.
+.kache:
+  variables:
+    RUSTC_WRAPPER: kache
+    KACHE_CACHE_DIR: $CI_PROJECT_DIR/.kache
+  before_script:
+    - .gitlab/scripts/install-tools.sh "$TOOLS" kache
+    - export PATH="$TOOLS/bin:$PATH"
+  after_script:
+    - export PATH="$TOOLS/bin:$PATH"
+    - kache stats || true
+    - timeout 60 kache daemon stop || true
 
 fmt:
   extends: .check
@@ -149,7 +177,9 @@ fmt:
     - cargo fmt --all --check
 
 clippy:
-  extends: .check
+  extends:
+    - .check
+    - .kache
   script:
     - rustup component add clippy
     - cargo clippy --workspace --all-targets --locked -- -D warnings
@@ -158,6 +188,7 @@ clippy:
 # units.
 .ecosystem-tools:
   before_script:
+    - !reference [.kache, before_script]
     - .gitlab/scripts/install-tools.sh "$TOOLS" node pnpm
     - export PATH="$TOOLS/bin:$PATH"
     - node --version && npm --version && pnpm --version && cargo --version
@@ -165,6 +196,7 @@ clippy:
 test:
   extends:
     - .check
+    - .kache
     - .ecosystem-tools
   script:
     - git --version
@@ -177,6 +209,7 @@ test:
 test-registries:
   extends:
     - .check
+    - .kache
     - .ecosystem-tools
   script:
     - .gitlab/scripts/install-tools.sh "$TOOLS" cargo-http-registry
@@ -191,9 +224,11 @@ test-registries:
 # plugins the tests run come from Maven Central once, into the cached
 # target/tmp/maven-plugins.
 test-maven:
-  extends: .check
-  # The cached target directory keeps the plugins the tests resolve ahead;
-  # a new list of them starts a new cache.
+  extends:
+    - .check
+    - .kache
+  # The cache keeps the plugins the tests resolve ahead, the one part of the
+  # target directory it keeps; a new list of them starts a new cache.
   cache:
     key:
       files:
@@ -203,7 +238,7 @@ test-maven:
     paths:
       - .cargo/registry/index
       - .cargo/registry/cache
-      - target/
+      - target/tmp/maven-plugins/
   script:
     - .gitlab/scripts/install-tools.sh "$TOOLS" java maven
     - export JAVA_HOME="$TOOLS/java" PATH="$TOOLS/bin:$PATH"
@@ -215,6 +250,7 @@ test-maven:
 test-git:
   extends:
     - .check
+    - .kache
     - .ecosystem-tools
   variables:
     GIT_VERSION: 2.15.0
@@ -230,7 +266,6 @@ test-git:
       paths:
         - .cargo/registry/index
         - .cargo/registry/cache
-        - target/
       policy: pull
   script:
     - |
@@ -251,7 +286,9 @@ test-git:
 # Builds the crate with the toolchain that rust-version in Cargo.toml names,
 # the minimum supported Rust version.
 msrv:
-  extends: .check
+  extends:
+    - .check
+    - .kache
   script:
     - version=$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml)
     - rustup toolchain install "$version" --profile minimal
@@ -274,7 +311,9 @@ deny:
 
 # Packages the crate as cargo publish does and builds the packaged crate.
 package:
-  extends: .check
+  extends:
+    - .check
+    - .kache
   script:
     - cargo package --locked
 
@@ -296,17 +335,19 @@ ci-scripts:
 # these tests run cosign itself, as install-tools.sh and the component pin
 # it, and shellcheck over the steps.
 test-component:
-  extends: .check
+  extends:
+    - .check
+    - .kache
   script:
     - .gitlab/scripts/install-tools.sh "$TOOLS" cosign shellcheck
     - export CUTWATER_TEST_COSIGN="$TOOLS/bin/cosign" CUTWATER_TEST_SHELLCHECK="$TOOLS/bin/shellcheck"
     - cargo test --locked --test component -- --ignored
 
 # The executable the CI/CD component's jobs run, built from the pipeline's
-# own commit. Like every job that builds or publishes, it restores no cache,
-# so that nothing another job's code left in a cache reaches the executable
-# that cutwater-mr and cutwater-publish run with the bot's and the
-# registries' credentials.
+# own commit. Like every job that builds or publishes, it restores no cache
+# and compiles without kache, so that nothing another job's code left in a
+# cache reaches the executable that cutwater-mr and cutwater-publish run with
+# the bot's and the registries' credentials.
 tool:
   stage: build
   needs: []

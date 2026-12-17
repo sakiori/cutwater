@@ -10,7 +10,7 @@
 # usage: .gitlab/scripts/install-tools.sh <dir> <tool>...
 #   tools: cargo-deny, shellcheck, node (with npm), pnpm, cargo-http-registry,
 #          cosign, zig, cargo-zigbuild, cargo-about (also on macOS), rustup
-#          (rustup-init, on macOS), java (a JDK, in <dir>/java), maven
+#          (rustup-init, on macOS), java (a JDK, in <dir>/java), maven, kache
 set -eu
 
 dir=${1:?usage: install-tools.sh <dir> <tool>...}
@@ -174,6 +174,16 @@ for tool in "$@"; do
         80ffca22aed9e8b9713a232f3394fd81d7f20322df75efdb2b047dbd3e3a23bb \
         maven 1
       ln -sf ../maven/bin/mvn "$dir/bin/mvn"
+      ;;
+    kache)
+      # The compile cache of the Rust jobs that the group's Linux runners
+      # run: the client and the engine it starts, from one release.
+      [ "$host" = Linux-x86_64 ] || unpinned
+      version=2.5.1
+      fetch "https://github.com/kunobi-ninja/kache/releases/download/v$version/kache-x86_64-unknown-linux-musl.tar.gz" \
+        af8c4f205bde66cf650efd35d9d912f9d631e3a19cbe410850600186cb9d00f1 "$dir/download"
+      tar -xf "$dir/download" -C "$dir/bin" kache kache-engine
+      rm "$dir/download"
       ;;
     *)
       echo "unknown tool: $tool" >&2
