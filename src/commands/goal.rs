@@ -85,15 +85,20 @@ pub fn run(args: &GoalArgs) -> Result<ExitCode> {
         let packages: Vec<VersionQuery> = released
             .iter()
             .filter(|release| release.adapter == kind)
-            .map(|release| VersionQuery {
-                unit: repo
+            .map(|release| {
+                let unit = repo
                     .unit_refs(kind)
                     .into_iter()
                     .find(|unit| unit.name == release.unit)
-                    .expect("a released unit is a unit of its adapter"),
-                version: release.next.clone(),
+                    .with_context(|| {
+                        format!("the released unit {} is not configured", release.unit)
+                    })?;
+                Ok(VersionQuery {
+                    unit,
+                    version: release.next.clone(),
+                })
             })
-            .collect();
+            .collect::<Result<_>>()?;
         if packages.is_empty() {
             continue;
         }

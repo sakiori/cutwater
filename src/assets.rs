@@ -44,7 +44,9 @@ pub fn resolve(root: &Path, unit: &Unit) -> Result<Vec<Asset>> {
                 let relative = entry
                     .path()
                     .strip_prefix(root)
-                    .expect("the walk stays below the root")
+                    .with_context(|| {
+                        format!("{} is outside {}", entry.path().display(), root.display())
+                    })?
                     .components()
                     .map(|part| part.as_os_str().to_string_lossy())
                     .collect::<Vec<_>>()

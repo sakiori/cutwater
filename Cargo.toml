@@ -54,6 +54,9 @@ toml_edit = "0.25.19"
 walkdir = "2.5.0"
 which = "8.0.6"
 
+[lints]
+workspace = true
+
 [dev-dependencies]
 assert_cmd = "2.2.2"
 expect-test = "1.5.1"
@@ -65,3 +68,12 @@ predicates = "3.1.4"
 # of the release archives, so that their dependencies stay out of the crate.
 [workspace]
 members = ["xtask"]
+
+# The lints of every crate of the workspace; clippy.toml lets tests unwrap.
+[workspace.lints.rust]
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+await_holding_lock = "deny"

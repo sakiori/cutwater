@@ -60,23 +60,15 @@ pub fn order<'e>(units: &Units, edges: &'e [Edge]) -> Result<Vec<String>, Vec<&'
             graph
                 .edge_indices()
                 .filter(|&edge| {
-                    let (from, to) = graph.edge_endpoints(edge).expect("the edge exists");
-                    members.contains(&from) && members.contains(&to)
+                    graph
+                        .edge_endpoints(edge)
+                        .is_some_and(|(from, to)| members.contains(&from) && members.contains(&to))
                 })
                 .map(|edge| graph[edge]),
         );
     }
     if !cycle_edges.is_empty() {
-        cycle_edges.sort_by(|a, b| {
-            (&a.dependent_unit, &a.dependency, a.kind, &a.location).cmp(&(
-                &b.dependent_unit,
-                &b.dependency,
-                b.kind,
-                &b.location,
-            ))
-        });
-        cycle_edges.dedup();
-        return Err(cycle_edges);
+        return Err(cycle_report(cycle_edges));
     }
 
     // Kahn's algorithm, by name among the ready units. When only edges
@@ -86,14 +78,13 @@ pub fn order<'e>(units: &Units, edges: &'e [Edge]) -> Result<Vec<String>, Vec<&'
     let mut blocking: BTreeMap<&str, BTreeSet<(&str, bool)>> =
         names.iter().map(|name| (*name, BTreeSet::new())).collect();
     for (dependent, dependency, soft, _) in &graph_edges {
-        blocking
-            .get_mut(dependent)
-            .expect("a unit")
-            .insert((dependency, *soft));
+        if let Some(dependencies) = blocking.get_mut(dependent) {
+            dependencies.insert((dependency, *soft));
+        }
     }
     let mut ordered = Vec::new();
     while !blocking.is_empty() {
-        let next = blocking
+        let Some(next) = blocking
             .iter()
             .find(|(_, dependencies)| dependencies.is_empty())
             .or_else(|| {
@@ -102,7 +93,22 @@ pub fn order<'e>(units: &Units, edges: &'e [Edge]) -> Result<Vec<String>, Vec<&'
                     .find(|(_, dependencies)| dependencies.iter().all(|(_, soft)| *soft))
             })
             .map(|(name, _)| *name)
-            .expect("edges outside fixed groups are acyclic");
+        else {
+            // The check above finds every cycle outside fixed groups, so this
+            // is unreachable: the cycle would be among the edges outside
+            // fixed groups between the remaining units.
+            return Err(cycle_report(
+                graph_edges
+                    .iter()
+                    .filter(|(dependent, dependency, soft, _)| {
+                        !soft
+                            && blocking.contains_key(dependent)
+                            && blocking.contains_key(dependency)
+                    })
+                    .map(|(.., edge)| *edge)
+                    .collect(),
+            ));
+        };
         blocking.remove(next);
         for dependencies in blocking.values_mut() {
             dependencies.retain(|(dependency, _)| *dependency != next);
@@ -110,6 +116,20 @@ pub fn order<'e>(units: &Units, edges: &'e [Edge]) -> Result<Vec<String>, Vec<&'
         ordered.push(next.to_string());
     }
     Ok(ordered)
+}
+
+/// The edges of cycles as `order` reports them: sorted, each once.
+fn cycle_report(mut edges: Vec<&Edge>) -> Vec<&Edge> {
+    edges.sort_by(|a, b| {
+        (&a.dependent_unit, &a.dependency, a.kind, &a.location).cmp(&(
+            &b.dependent_unit,
+            &b.dependency,
+            b.kind,
+            &b.location,
+        ))
+    });
+    edges.dedup();
+    edges
 }
 
 #[cfg(test)]

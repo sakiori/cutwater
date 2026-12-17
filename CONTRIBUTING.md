@@ -2,22 +2,23 @@
 
 ## Building and testing
 
-cutwater builds with the Rust toolchain that `rust-toolchain.toml` names, which rustup installs; `rust-version` in `Cargo.toml` is the oldest supported. The tests run git 2.15 or newer, a POSIX `sh`, curl, and the ecosystem tools the tool runs: npm and pnpm, with Node.js, and cargo.
+cutwater builds with the Rust toolchain that `rust-toolchain.toml` names, which rustup installs; `rust-version` in `Cargo.toml` is the oldest supported. The tests run git 2.15 or newer, a POSIX `sh`, curl, and the ecosystem tools the tool runs: npm and pnpm, with Node.js, and cargo. cargo-nextest runs the tests, and cargo-shear finds dependencies that no crate uses: `cargo install --locked cargo-nextest cargo-shear` installs both, and `install-tools.sh` pins them for CI. nextest does not run doctests, of which there are none; a documentation example needs `cargo test --doc`. The lints in `[workspace.lints]` of `Cargo.toml` apply to every crate: no unsafe code, and no `unwrap` or `expect` outside tests, which `clippy.toml` allows, except in the few places marked `#[expect]` with the reason they cannot fail.
 
 ```sh
 cargo build --locked
-cargo test --locked --workspace
+cargo nextest run --workspace --locked
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo shear --locked
 ```
 
 Three groups of tests are ignored by default, because they need tools of their own, which their CI jobs install with the versions and checksums that `.gitlab/scripts/install-tools.sh` and the lockfiles under `.gitlab/` pin:
 
-- `tests/registries.rs` publishes to a local Verdaccio and a local cargo-http-registry, named by `CUTWATER_TEST_VERDACCIO` and `CUTWATER_TEST_CARGO_HTTP_REGISTRY`: `npm ci --prefix .gitlab/verdaccio --ignore-scripts` installs Verdaccio, and `cargo test --locked --test registries -- --ignored` runs them.
-- `tests/component.rs` runs cosign 3.1.4 and shellcheck 0.11.0 on the CI/CD component's steps, named by `CUTWATER_TEST_COSIGN` and `CUTWATER_TEST_SHELLCHECK`: `cargo test --locked --test component -- --ignored` runs them.
-- `tests/maven.rs` runs Maven 3.9.16 on a JDK 25, named by `CUTWATER_TEST_MVN`, with settings and local repositories of its own and `file://` and HTTP deploy repositories on the machine; the plugins the tests run come from Maven Central once, into `target/tmp/maven-plugins`, which the tests' settings then make the mirror of Maven Central: `cargo test --locked --test maven -- --ignored` runs them.
+- `tests/registries.rs` publishes to a local Verdaccio and a local cargo-http-registry, named by `CUTWATER_TEST_VERDACCIO` and `CUTWATER_TEST_CARGO_HTTP_REGISTRY`: `npm ci --prefix .gitlab/verdaccio --ignore-scripts` installs Verdaccio, and `cargo nextest run --locked --test registries --run-ignored only` runs them.
+- `tests/component.rs` runs cosign 3.1.4 and shellcheck 0.11.0 on the CI/CD component's steps, named by `CUTWATER_TEST_COSIGN` and `CUTWATER_TEST_SHELLCHECK`: `cargo nextest run --locked --test component --run-ignored only` runs them.
+- `tests/maven.rs` runs Maven 3.9.16 on a JDK 25, named by `CUTWATER_TEST_MVN`, with settings and local repositories of its own and `file://` and HTTP deploy repositories on the machine; the plugins the tests run come from Maven Central once, into `target/tmp/maven-plugins`, which the tests' settings then make the mirror of Maven Central: `cargo nextest run --locked --test maven --run-ignored only` runs them.
 
-Merge request pipelines also build with the oldest supported Rust and test against the oldest supported git, run `cargo deny check` as `deny.toml` configures it, package the crate, run shellcheck on `.gitlab/scripts/`, and, when a change can affect the build, build the Linux release archives. `.gitlab/scripts/build-release.sh <target>` builds an archive: a Linux target with cargo-zigbuild and zig, a macOS target on macOS with the Xcode Command Line Tools, each with cargo-about 0.9.2 and the toolchain's `rust-src` component for the third-party notices, which `cargo run --locked -p xtask -- notices <dir> <target>` writes. `install-tools.sh` installs the pinned tools on x86_64 Linux, and rustup-init and cargo-about on Apple silicon macOS.
+Merge request pipelines also build with the oldest supported Rust and test against the oldest supported git, run `cargo deny check` as `deny.toml` configures it, package the crate, run shellcheck on `.gitlab/scripts/`, and, when a change can affect the build, build the Linux release archives. `.gitlab/scripts/build-release.sh <target>` builds an archive, once `rustup target add <target>` has added the target: a Linux target with cargo-zigbuild and zig, a macOS target on macOS with the Xcode Command Line Tools, each with cargo-about 0.9.2 and the toolchain's `rust-src` component for the third-party notices, which `cargo run --locked -p xtask -- notices <dir> <target>` writes. `install-tools.sh` installs the pinned tools on x86_64 Linux, and rustup-init and cargo-about on Apple silicon macOS.
 
 ## Merge requests
 

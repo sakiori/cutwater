@@ -106,8 +106,8 @@ pub fn set_catalog_entry(text: &str, keys: &[String], range: &str) -> Result<Str
     let written = &text[start..end];
     let candidates = match written.chars().next() {
         Some('\'') => vec![format!("'{}'", range.replace('\'', "''"))],
-        Some('"') => vec![double_quoted(range)],
-        _ => vec![range.to_string(), double_quoted(range)],
+        Some('"') => vec![super::json_string(range)],
+        _ => vec![range.to_string(), super::json_string(range)],
     };
     for candidate in candidates {
         let edited = format!("{}{candidate}{}", &text[..start], &text[end..]);
@@ -136,10 +136,6 @@ impl PnpmWorkspace {
         };
         Some(value.value.clone())
     }
-}
-
-fn double_quoted(value: &str) -> String {
-    serde_json::to_string(value).expect("a string serializes to JSON")
 }
 
 #[cfg(test)]

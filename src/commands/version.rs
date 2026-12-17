@@ -241,7 +241,7 @@ pub fn changes(repo: &Repository, planned: &Planned) -> Result<Changes> {
         let unit = repo
             .units
             .get(&release.unit)
-            .expect("a released unit exists");
+            .with_context(|| format!("the released unit {} is not configured", release.unit))?;
         let file = if unit.path == "." {
             "CHANGELOG.md".to_string()
         } else {
@@ -283,7 +283,7 @@ pub fn changes(repo: &Repository, planned: &Planned) -> Result<Changes> {
     }
     match &plan.pre {
         Some(state) => {
-            let text = state.render();
+            let text = state.render()?;
             if read_if_present(root, PRE_FILE)?.as_deref() != Some(text.as_str()) {
                 writes.insert(PRE_FILE.to_string(), text);
             }

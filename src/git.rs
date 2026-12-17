@@ -49,11 +49,16 @@ impl Output {
         if self.success() {
             Ok(self.stdout)
         } else {
-            Err(GitError {
-                args: self.args,
-                code: self.code,
-                stderr: self.stderr,
-            })
+            Err(self.error())
+        }
+    }
+
+    /// The error of this run, whatever its exit status.
+    fn error(self) -> GitError {
+        GitError {
+            args: self.args,
+            code: self.code,
+            stderr: self.stderr,
         }
     }
 }
@@ -249,7 +254,7 @@ impl Git {
         match out.code {
             Some(0) => Ok(true),
             Some(1) => Ok(false),
-            _ => Err(out.checked().unwrap_err().into()),
+            _ => Err(out.error().into()),
         }
     }
 

@@ -627,8 +627,16 @@ fn stream_tool(
             kept
         })
     };
-    let stdout = echo(Box::new(child.stdout.take().expect("stdout is piped")));
-    let stderr = echo(Box::new(child.stderr.take().expect("stderr is piped")));
+    let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(AdapterError::new(
+            file,
+            format!("{purpose}: cannot read the output of {tool}"),
+        ));
+    };
+    let stdout = echo(Box::new(stdout));
+    let stderr = echo(Box::new(stderr));
     let status = child
         .wait()
         .map_err(|err| tool_error(&err, tool, file, purpose))?;
@@ -637,6 +645,15 @@ fn stream_tool(
         stdout: stdout.join().unwrap_or_default(),
         stderr: stderr.join().unwrap_or_default(),
     })
+}
+
+/// `value` as a JSON string literal, in double quotes and escaped.
+#[expect(
+    clippy::expect_used,
+    reason = "serde_json serializes every string, with its escapes"
+)]
+fn json_string(value: &str) -> String {
+    serde_json::to_string(value).expect("a string serializes to JSON")
 }
 
 /// What a failed tool said: its standard error, or its standard output when
@@ -656,7 +673,7 @@ pub fn refresh(root: &Path, lockfile: &Lockfile) -> Result<(), AdapterError> {
     let (tool, args) = lockfile
         .command
         .split_first()
-        .expect("a lockfile command names its tool");
+        .ok_or_else(|| AdapterError::new(&lockfile.path, "names no command that refreshes it"))?;
     let mut command = std::process::Command::new(tool);
     if tool != "cargo" {
         without_cargo_tokens(&mut command);

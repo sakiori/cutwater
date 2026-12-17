@@ -6,7 +6,7 @@ use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow, bail};
 use serde::Serialize;
 
 use crate::adapter::AdapterKind;
@@ -85,14 +85,14 @@ pub fn for_step(checks: &[CheckSettings], step: CheckStep) -> Vec<&CheckSettings
 /// with `input` on standard input and its output passed through; `true`
 /// when every check passed.
 pub fn run(root: &Path, checks: &[&CheckSettings], input: &Input) -> Result<bool> {
-    let json = serde_json::to_vec(input).expect("the check input serializes");
+    let json = serde_json::to_vec(input).context("cannot write the checks' input")?;
     let mut passed = true;
     for check in checks {
         let name = check.name.get_ref();
         let (program, args) = check
             .command
             .split_first()
-            .expect("a check's command names a program");
+            .with_context(|| format!("repository check `{name}` names no command"))?;
         crate::outln!("Repository check `{name}`:")?;
         std::io::stdout().flush()?;
         let mut child = crate::adapter::without_cargo_tokens(&mut Command::new(program))
@@ -101,7 +101,11 @@ pub fn run(root: &Path, checks: &[&CheckSettings], input: &Input) -> Result<bool
             .stdin(Stdio::piped())
             .spawn()
             .with_context(|| format!("repository check `{name}`: cannot run `{program}`"))?;
-        let mut stdin = child.stdin.take().expect("the check's stdin is piped");
+        let Some(mut stdin) = child.stdin.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!("repository check `{name}`: cannot write the input of `{program}`");
+        };
         // The check may exit without reading its input, or read it only
         // after writing more than a pipe holds.
         let writer = std::thread::spawn({
@@ -116,7 +120,7 @@ pub fn run(root: &Path, checks: &[&CheckSettings], input: &Input) -> Result<bool
             .with_context(|| format!("repository check `{name}`: cannot wait for `{program}`"))?;
         writer
             .join()
-            .expect("the input writer does not panic")
+            .map_err(|_| anyhow!("repository check `{name}`: writing its input failed"))?
             .with_context(|| format!("repository check `{name}`: cannot write its input"))?;
         if status.success() {
             crate::outln!("Repository check `{name}` passed.")?;

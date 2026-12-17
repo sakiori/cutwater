@@ -126,13 +126,15 @@ impl PreState {
         Ok(state)
     }
 
-    pub fn render(&self) -> String {
+    pub fn render(&self) -> Result<String> {
         let mut text = String::from(
             "# Prerelease mode: `cutwater pre enter` and `cutwater pre exit` set the mode,\n\
              # `cutwater version` records the prereleases.\n\n",
         );
-        text.push_str(&toml::to_string_pretty(self).expect("the prerelease state serializes"));
-        text
+        text.push_str(
+            &toml::to_string_pretty(self).with_context(|| format!("cannot write {PRE_FILE}"))?,
+        );
+        Ok(text)
     }
 }
 
@@ -176,7 +178,7 @@ mod tests {
                 },
             )]),
         };
-        let text = state.render();
+        let text = state.render().unwrap();
         expect_test::expect![[r##"
             # Prerelease mode: `cutwater pre enter` and `cutwater pre exit` set the mode,
             # `cutwater version` records the prereleases.

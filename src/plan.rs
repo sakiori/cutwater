@@ -248,17 +248,17 @@ pub fn plan(input: &Input, accepts: &Accepts) -> Result<Plan> {
             let bumps: Vec<Option<Bump>> = group
                 .members
                 .iter()
-                .map(|member| units[member.as_str()].bump)
-                .collect();
+                .map(|member| Ok(planned(&units, member)?.bump))
+                .collect::<Result<_>>()?;
             if bumps.iter().all(Option::is_none) {
                 continue;
             }
             for member in &group.members {
-                let unit = units.get_mut(member.as_str()).expect("a member is a unit");
+                let unit = planned_mut(&mut units, member)?;
                 unit.bump = unit.bump.max(Some(Bump::None));
             }
         }
-        versions = next_versions(input, &units, pre, label);
+        versions = next_versions(input, &units, pre, label)?;
         let mut changed = false;
         for edge in input.edges {
             let Some(dependent) = edge.dependent_unit.as_deref() else {
@@ -269,7 +269,7 @@ pub fn plan(input: &Input, accepts: &Accepts) -> Result<Plan> {
             else {
                 continue;
             };
-            let unit = &units[dependent];
+            let unit = planned(&units, dependent)?;
             // A new unit releases only through its own changesets, and a
             // member of the dependency's own fixed group releases with it.
             if !edge.kind.releases_dependent()
@@ -278,7 +278,7 @@ pub fn plan(input: &Input, accepts: &Accepts) -> Result<Plan> {
             {
                 continue;
             }
-            let adapter = units[edge.dependency.as_str()].adapter;
+            let adapter = planned(&units, &edge.dependency)?.adapter;
             if accepts(adapter, range, &edge.location.file, version)? {
                 continue;
             }
@@ -286,7 +286,7 @@ pub fn plan(input: &Input, accepts: &Accepts) -> Result<Plan> {
             // minor or major release, makes the dependent's next release
             // major, as in Changesets; any other release outside a range
             // makes a patch.
-            let dependency_bump = release_bump(input, &units, &edge.dependency);
+            let dependency_bump = release_bump(input, &units, &edge.dependency)?;
             let caused = if edge.kind == EdgeKind::Peer
                 && dependency_bump >= Bump::Minor
                 && !accepts(adapter, range, &edge.location.file, &final_version(version))?
@@ -295,7 +295,7 @@ pub fn plan(input: &Input, accepts: &Accepts) -> Result<Plan> {
             } else {
                 Bump::Patch
             };
-            let unit = units.get_mut(dependent).expect("a unit");
+            let unit = planned_mut(&mut units, dependent)?;
             unit.caused = unit.caused.max(Some(caused));
             if unit.bump.is_none_or(|bump| bump < caused) {
                 unit.bump = Some(caused);
@@ -316,7 +316,7 @@ pub fn plan(input: &Input, accepts: &Accepts) -> Result<Plan> {
             continue;
         };
         if accepts(
-            units[edge.dependency.as_str()].adapter,
+            planned(&units, &edge.dependency)?.adapter,
             range,
             &edge.location.file,
             version,
@@ -332,15 +332,20 @@ pub fn plan(input: &Input, accepts: &Accepts) -> Result<Plan> {
     // prerelease names one of its version, and takes the final version.
     let mut prerelease_ranges: Vec<(&Edge, &Version)> = Vec::new();
     for (edge, version) in &inside {
-        let current = &units[edge.dependency.as_str()].current;
+        let current = planned(&units, &edge.dependency)?.current;
         let Some(current) = current.filter(|current| !current.version.pre.is_empty()) else {
             continue;
         };
         if edge.follows || !version.pre.is_empty() {
             continue;
         }
-        let range = edge.range.as_deref().expect("a judged edge has a range");
-        let adapter = units[edge.dependency.as_str()].adapter;
+        let range = edge.range.as_deref().with_context(|| {
+            format!(
+                "{}: the dependency on {} has no range",
+                edge.location.file, edge.dependency
+            )
+        })?;
+        let adapter = planned(&units, &edge.dependency)?.adapter;
         if accepts(adapter, range, &edge.location.file, &current.version)? {
             prerelease_ranges.push((edge, version));
         }
@@ -353,7 +358,7 @@ pub fn plan(input: &Input, accepts: &Accepts) -> Result<Plan> {
         let Some(next) = versions.get(name.as_str()) else {
             continue;
         };
-        let unit = &units[name.as_str()];
+        let unit = planned(&units, name)?;
         if let Some(current) = unit.current
             && *next <= current.version
         {
@@ -462,7 +467,7 @@ pub fn plan(input: &Input, accepts: &Accepts) -> Result<Plan> {
                 dependency_bump.max(recorded.dependency_bump()?.unwrap_or(Bump::Patch));
         }
 
-        let mut bump = release_bump(input, &units, name).max(dependency_bump);
+        let mut bump = release_bump(input, &units, name)?.max(dependency_bump);
         if let Some(current) = unit.current {
             bump = bump.max(bump_between(&current.version, next));
         }
@@ -528,7 +533,7 @@ pub fn plan(input: &Input, accepts: &Accepts) -> Result<Plan> {
                 .units
                 .retain(|name, _| input.units.get(name).is_some());
             for release in &releases {
-                let unit = &units[release.unit.as_str()];
+                let unit = planned(&units, &release.unit)?;
                 let base = final_version(&release.next);
                 let recorded = state
                     .units
@@ -578,18 +583,41 @@ pub fn plan(input: &Input, accepts: &Accepts) -> Result<Plan> {
 
 /// The release type of a unit the plan releases: its group's highest bump,
 /// at least a patch, or its own bump.
-fn release_bump(input: &Input, units: &BTreeMap<&str, UnitPlan>, name: &str) -> Bump {
-    let bump = |name: &str| units[name].bump.unwrap_or(Bump::None);
-    match input.units.group_of(name) {
+fn release_bump(input: &Input, units: &BTreeMap<&str, UnitPlan>, name: &str) -> Result<Bump> {
+    let bump = |name: &str| Ok(planned(units, name)?.bump.unwrap_or(Bump::None));
+    Ok(match input.units.group_of(name) {
         Some(group) => group
             .members
             .iter()
             .map(|member| bump(member))
+            .collect::<Result<Vec<_>>>()?
+            .into_iter()
             .max()
             .unwrap_or(Bump::None)
             .max(Bump::Patch),
-        None => bump(name),
-    }
+        None => bump(name)?,
+    })
+}
+
+/// The plan of the unit `name`. Every name the plan meets is a unit, so a
+/// missing one is an inconsistency of the plan, reported as an error.
+fn planned<'u, 'a>(
+    units: &'u BTreeMap<&'a str, UnitPlan<'a>>,
+    name: &str,
+) -> Result<&'u UnitPlan<'a>> {
+    units
+        .get(name)
+        .with_context(|| format!("`{name}` is not a unit of the plan"))
+}
+
+/// The plan of the unit `name`, to change.
+fn planned_mut<'u, 'a>(
+    units: &'u mut BTreeMap<&'a str, UnitPlan<'a>>,
+    name: &str,
+) -> Result<&'u mut UnitPlan<'a>> {
+    units
+        .get_mut(name)
+        .with_context(|| format!("`{name}` is not a unit of the plan"))
 }
 
 fn same_group(units: &Units, a: &str, b: &str) -> bool {
@@ -681,13 +709,15 @@ fn next_versions<'a>(
     units: &BTreeMap<&'a str, UnitPlan<'a>>,
     pre: Option<&PreState>,
     label: Option<&str>,
-) -> BTreeMap<&'a str, Version> {
+) -> Result<BTreeMap<&'a str, Version>> {
     let mut versions = BTreeMap::new();
     for group in input.units.groups() {
         let members: Vec<&UnitPlan> = group
             .members
             .iter()
-            .map(|member| &units[member.as_str()])
+            .map(|member| planned(units, member))
+            .collect::<Result<Vec<_>>>()?
+            .into_iter()
             .filter(|unit| unit.bump.is_some())
             .collect();
         if members.is_empty() {
@@ -716,14 +746,14 @@ fn next_versions<'a>(
                 .map(|unit| final_base(unit, highest, label.is_some()))
                 .max()
         }
-        .expect("a member releases");
+        .with_context(|| format!("no member of the group {} releases", group.name))?;
         let number = members
             .iter()
             .map(|unit| counter(pre, unit.name, &base))
             .max()
             .unwrap_or_default();
         for unit in members {
-            versions.insert(unit.name, finish(&base, label, number));
+            versions.insert(unit.name, finish(&base, label, number)?);
         }
     }
     for (name, unit) in units {
@@ -731,10 +761,10 @@ fn next_versions<'a>(
             continue;
         }
         if let Some(bump) = unit.bump {
-            versions.insert(*name, next_version(unit, bump, pre, label));
+            versions.insert(*name, next_version(unit, bump, pre, label)?);
         }
     }
-    versions
+    Ok(versions)
 }
 
 /// A unit's next version for `bump` on its own.
@@ -743,7 +773,7 @@ fn next_version(
     bump: Bump,
     pre: Option<&PreState>,
     label: Option<&str>,
-) -> Version {
+) -> Result<Version> {
     let base = final_base(unit, bump.max(Bump::Patch), label.is_some());
     finish(&base, label, counter(pre, unit.name, &base))
 }
@@ -761,13 +791,13 @@ fn final_base(unit: &UnitPlan, bump: Bump, prerelease_mode: bool) -> Version {
 }
 
 /// The release of `base`: `<base>-<label>.<number>` in prerelease mode.
-fn finish(base: &Version, label: Option<&str>, number: u64) -> Version {
+fn finish(base: &Version, label: Option<&str>, number: u64) -> Result<Version> {
     let mut version = base.clone();
     if let Some(label) = label {
         version.pre = Prerelease::new(&format!("{label}.{number}"))
-            .expect("a checked label makes a prerelease");
+            .with_context(|| format!("`{label}` cannot name a prerelease"))?;
     }
-    version
+    Ok(version)
 }
 
 /// The number of the next prerelease of `base` of unit `name`, counting

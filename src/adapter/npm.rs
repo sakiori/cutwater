@@ -882,7 +882,7 @@ fn set_json_strings(
             .and_then(|property| property.value())
             .and_then(|value| value.as_string_lit())
             .ok_or_else(missing)?;
-        literal.set_raw_value(serde_json::to_string(value).expect("a string serializes"));
+        literal.set_raw_value(super::json_string(value));
     }
     Ok(root.to_string())
 }

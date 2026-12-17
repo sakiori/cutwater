@@ -164,6 +164,11 @@ fn plugin_cache(mvn: &Path) -> &'static Path {
                 .unwrap_or_default(),
             common::maven::PLUGINS
         );
+        // cargo-nextest runs each test in a process of its own: the first
+        // to take the lock resolves the plugins, the others wait for it.
+        std::fs::create_dir_all(env!("CARGO_TARGET_TMPDIR")).unwrap();
+        let lock = std::fs::File::create(cache.with_extension("lock")).unwrap();
+        lock.lock().unwrap();
         let ready = cache.join(".resolved");
         if std::fs::read_to_string(&ready).ok().as_deref() == Some(marker.as_str()) {
             return cache;

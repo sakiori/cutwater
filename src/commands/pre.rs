@@ -80,5 +80,5 @@ fn write(path: &std::path::Path, state: &PreState) -> Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).with_context(|| format!("cannot create {PRE_FILE}"))?;
     }
-    std::fs::write(path, state.render()).with_context(|| format!("cannot write {PRE_FILE}"))
+    std::fs::write(path, state.render()?).with_context(|| format!("cannot write {PRE_FILE}"))
 }

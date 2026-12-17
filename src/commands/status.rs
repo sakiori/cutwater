@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::process::ExitCode;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde::Serialize;
 
 use super::{Planned, Repository};
@@ -19,7 +19,7 @@ pub fn run(args: &StatusArgs) -> Result<ExitCode> {
         let status = Status::new(&planned);
         crate::outln!(
             "{}",
-            serde_json::to_string_pretty(&status).expect("the status serializes")
+            serde_json::to_string_pretty(&status).context("cannot write the status as JSON")?
         )?;
     } else {
         print_prerelease(planned.pre.as_ref())?;

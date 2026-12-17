@@ -381,10 +381,13 @@ impl<'r> Run<'r> {
         }
         let commits = release_commit::find(git, &repo.config.default_branch, &names)?;
         for name in &names {
-            let unit = repo.units.get(name).expect("a released unit is a unit");
+            let unit = repo
+                .units
+                .get(name)
+                .with_context(|| format!("the released unit {name} is not configured"))?;
             let version = manifest
                 .get(name)
-                .expect("a released unit has an entry")
+                .with_context(|| format!("the version manifest has no entry for {name}"))?
                 .version
                 .to_string();
             let (owner_name, group, template) = match repo.units.group_of(name) {
@@ -392,7 +395,9 @@ impl<'r> Run<'r> {
                 None => (
                     name.clone(),
                     false,
-                    unit.tag.as_ref().expect("a unit outside groups has a tag"),
+                    unit.tag
+                        .as_ref()
+                        .with_context(|| format!("the unit {name} has no tag template"))?,
                 ),
             };
             let owner = match run
@@ -726,7 +731,9 @@ impl<'r> Run<'r> {
                         .released
                         .iter()
                         .find(|unit| unit.name == blocker)
-                        .expect("an unavailable unit is released");
+                        .with_context(|| {
+                            format!("the unavailable unit {blocker} is not released")
+                        })?;
                     format!(
                         "`{blocker}` {}, which it depends on, is missing from its registry; \
                          retry this job once the pipeline of its release commit {} published it",
@@ -900,7 +907,12 @@ impl<'r> Run<'r> {
                 .repo
                 .units
                 .get(&self.released[member].name)
-                .expect("a unit");
+                .with_context(|| {
+                    format!(
+                        "the released unit {} is not configured",
+                        self.released[member].name
+                    )
+                })?;
             let package = unit.registry_name.clone();
             let version = self.released[member].version.clone();
             for (asset, present) in &uploads[&member] {
@@ -1010,20 +1022,14 @@ impl<'r> Run<'r> {
     /// The directory the adapters share across the run, created when
     /// first needed.
     fn work_dir(&mut self) -> Result<std::path::PathBuf> {
-        if self.work.is_none() {
-            self.work = Some(
-                tempfile::Builder::new()
-                    .prefix("cutwater-publish-")
-                    .tempdir()
-                    .context("cannot create the run's working directory")?,
-            );
-        }
-        Ok(self
-            .work
-            .as_ref()
-            .expect("the working directory exists")
-            .path()
-            .to_path_buf())
+        let work = match self.work.take() {
+            Some(work) => work,
+            None => tempfile::Builder::new()
+                .prefix("cutwater-publish-")
+                .tempdir()
+                .context("cannot create the run's working directory")?,
+        };
+        Ok(self.work.insert(work).path().to_path_buf())
     }
 
     /// Asks each unit's registry whether it holds the unit's version; for
@@ -1070,10 +1076,17 @@ impl<'r> Run<'r> {
                 answers.insert(member, answer);
             }
         }
-        Ok(members
+        members
             .iter()
-            .map(|member| answers.remove(member).expect("every unit is asked"))
-            .collect())
+            .map(|member| {
+                answers.remove(member).with_context(|| {
+                    format!(
+                        "no registry was asked about {}",
+                        self.released[*member].name
+                    )
+                })
+            })
+            .collect()
     }
 
     /// Fails for each tool that publishing the units runs and the `PATH`
@@ -1245,7 +1258,10 @@ impl<'r> Run<'r> {
     /// checksum.
     fn check_assets(&self, forge: &dyn Forge, member: usize) -> Result<Vec<(Asset, bool)>> {
         let released = &self.released[member];
-        let unit = self.repo.units.get(&released.name).expect("a unit");
+        let unit =
+            self.repo.units.get(&released.name).with_context(|| {
+                format!("the released unit {} is not configured", released.name)
+            })?;
         if unit.assets.is_empty() {
             return Ok(Vec::new());
         }
@@ -1291,7 +1307,8 @@ impl<'r> Run<'r> {
             });
             crate::outln!(
                 "{}",
-                serde_json::to_string_pretty(&self.record).expect("the record serializes")
+                serde_json::to_string_pretty(&self.record)
+                    .context("cannot write the record as JSON")?
             )?;
         }
         Ok(match self.severity {

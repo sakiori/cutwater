@@ -10,7 +10,8 @@
 # usage: .gitlab/scripts/install-tools.sh <dir> <tool>...
 #   tools: cargo-deny, shellcheck, node (with npm), pnpm, cargo-http-registry,
 #          cosign, zig, cargo-zigbuild, cargo-about (also on macOS), rustup
-#          (rustup-init, on macOS), java (a JDK, in <dir>/java), maven, kache
+#          (rustup-init, on macOS), java (a JDK, in <dir>/java), maven, kache,
+#          cargo-nextest, cargo-shear
 set -eu
 
 dir=${1:?usage: install-tools.sh <dir> <tool>...}
@@ -184,6 +185,20 @@ for tool in "$@"; do
         af8c4f205bde66cf650efd35d9d912f9d631e3a19cbe410850600186cb9d00f1 "$dir/download"
       tar -xf "$dir/download" -C "$dir/bin" kache kache-engine
       rm "$dir/download"
+      ;;
+    cargo-nextest)
+      [ "$host" = Linux-x86_64 ] || unpinned
+      version=0.9.154
+      unpack "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-$version/cargo-nextest-$version-x86_64-unknown-linux-musl.tar.gz" \
+        20e8811cceb5e48aadaec635b5f8429933d358ab701891f2eebb31a8e1c080a1 \
+        cargo-nextest
+      ;;
+    cargo-shear)
+      [ "$host" = Linux-x86_64 ] || unpinned
+      version=1.14.1
+      unpack "https://github.com/Boshen/cargo-shear/releases/download/v$version/cargo-shear-x86_64-unknown-linux-musl.tar.gz" \
+        7b4cec5ec12e22717670721ace1edbd97a65cb9e08864466d292a3009bb85d1a \
+        cargo-shear
       ;;
     *)
       echo "unknown tool: $tool" >&2

@@ -510,7 +510,7 @@ impl Forge for GitLab {
         let endpoint = gitlab::api::projects::Project::builder()
             .project(self.project())
             .build()
-            .expect("the project endpoint has its fields");
+            .context("the project endpoint lacks a field")?;
         let project: ProjectJson = self.query("read the project's merge settings", &endpoint)?;
         let method = match project.merge_method.as_str() {
             "merge" => MergeMethod::Merge,
@@ -530,7 +530,7 @@ impl Forge for GitLab {
             .project(self.project())
             .branch(name)
             .build()
-            .expect("the branch endpoint has its fields");
+            .context("the branch endpoint lacks a field")?;
         let branch: Option<BranchJson> =
             self.query_optional(&format!("read the branch `{name}`"), &endpoint)?;
         Ok(branch.map(|branch| Commit {
@@ -546,7 +546,7 @@ impl Forge for GitLab {
             .source_branch(source)
             .target_branch(target)
             .build()
-            .expect("the merge requests endpoint has its fields");
+            .context("the merge requests endpoint lacks a field")?;
         let found: Vec<MergeRequestJson> = api::paged(endpoint, Pagination::All)
             .query(&self.client)
             .map_err(|err| {
@@ -597,8 +597,9 @@ impl Forge for GitLab {
                     builder.action(CommitActionType::Delete);
                 }
             }
-            builder.build().expect("a commit action has its content")
+            builder.build().context("a commit action lacks its content")
         });
+        let actions = actions.collect::<Result<Vec<_>>>()?;
         let endpoint = CreateCommit::builder()
             .project(self.project())
             .branch(commit.branch)
@@ -607,7 +608,7 @@ impl Forge for GitLab {
             .force(true)
             .actions(actions)
             .build()
-            .expect("the commit endpoint has its fields");
+            .context("the commit endpoint lacks a field")?;
         let written: CommitJson = self.query(
             &format!("write the release commit onto `{}`", commit.branch),
             &endpoint,
@@ -629,7 +630,7 @@ impl Forge for GitLab {
             .title(title)
             .description(description)
             .build()
-            .expect("the merge request endpoint has its fields");
+            .context("the merge request endpoint lacks a field")?;
         let created: MergeRequestJson =
             self.query("create the release merge request", &endpoint)?;
         Ok(created.into())
@@ -642,7 +643,7 @@ impl Forge for GitLab {
             .title(title)
             .description(description)
             .build()
-            .expect("the merge request endpoint has its fields");
+            .context("the merge request endpoint lacks a field")?;
         self.send(
             &format!("update the release merge request !{number}"),
             endpoint,
@@ -656,7 +657,7 @@ impl Forge for GitLab {
             .merge_request(number)
             .body(note)
             .build()
-            .expect("the note endpoint has its fields");
+            .context("the note endpoint lacks a field")?;
         self.send(
             &format!("comment on the release merge request !{number}"),
             endpoint,
@@ -666,7 +667,7 @@ impl Forge for GitLab {
             .merge_request(number)
             .state_event(MergeRequestStateEvent::Close)
             .build()
-            .expect("the merge request endpoint has its fields");
+            .context("the merge request endpoint lacks a field")?;
         self.send(
             &format!("close the release merge request !{number}"),
             endpoint,
@@ -677,7 +678,7 @@ impl Forge for GitLab {
     fn bot(&self) -> Result<Bot> {
         let endpoint = CurrentUser::builder()
             .build()
-            .expect("the user endpoint has its fields");
+            .context("the user endpoint lacks a field")?;
         let bot: BotJson = self.query("read the bot's account", &endpoint)?;
         Ok(Bot {
             id: bot.id,
@@ -691,7 +692,7 @@ impl Forge for GitLab {
             .project(self.project())
             .user(user)
             .build()
-            .expect("the member endpoint has its fields");
+            .context("the member endpoint lacks a field")?;
         let member: Option<MemberJson> =
             self.query_optional("read the bot's access level in the project", &endpoint)?;
         Ok(member.map_or(0, |member| member.access_level))
@@ -702,7 +703,7 @@ impl Forge for GitLab {
             .group(group)
             .user(user)
             .build()
-            .expect("the group member endpoint has its fields");
+            .context("the group member endpoint lacks a field")?;
         let member: Option<MemberJson> = self.query_optional(
             &format!("read the bot's membership of group {group}"),
             &endpoint,
@@ -714,7 +715,7 @@ impl Forge for GitLab {
         let endpoint = gitlab::api::projects::Project::builder()
             .project(self.project())
             .build()
-            .expect("the project endpoint has its fields");
+            .context("the project endpoint lacks a field")?;
         let project: SharesJson =
             self.query("read the groups the project is shared with", &endpoint)?;
         Ok(project.shared_with_groups.map(|shares| {
@@ -732,7 +733,7 @@ impl Forge for GitLab {
         let endpoint = ProtectedTags::builder()
             .project(self.project())
             .build()
-            .expect("the protected tags endpoint has its fields");
+            .context("the protected tags endpoint lacks a field")?;
         let found: Vec<ProtectedTagJson> = api::paged(endpoint, Pagination::All)
             .query(&self.client)
             .map_err(|err| self.failed("list the project's protected tags", err))?;
@@ -754,7 +755,7 @@ impl Forge for GitLab {
             .project(self.project())
             .tag_name(name)
             .build()
-            .expect("the tag endpoint has its fields");
+            .context("the tag endpoint lacks a field")?;
         let tag: Option<TagJson> =
             self.query_optional(&format!("read the tag `{name}`"), &endpoint)?;
         Ok(tag.map(|tag| tag.commit.id))
@@ -778,7 +779,7 @@ impl Forge for GitLab {
             .order_by(PipelineOrderBy::Id)
             .sort(SortOrder::Descending)
             .build()
-            .expect("the pipelines endpoint has its fields");
+            .context("the pipelines endpoint lacks a field")?;
         let found: Vec<PipelineJson> = api::paged(endpoint, Pagination::Limit(1))
             .query(&self.client)
             .map_err(|err| self.failed(&format!("list the pipelines of {commit}"), err))?;
@@ -809,7 +810,7 @@ impl Forge for GitLab {
                 .project(self.project())
                 .package_id(found.id)
                 .build()
-                .expect("the package files endpoint has its fields");
+                .context("the package files endpoint lacks a field")?;
             let listed: Vec<PackageFileJson> = api::paged(endpoint, Pagination::All)
                 .query(&self.client)
                 .map_err(|err| self.failed(&what, err))?;
@@ -843,7 +844,7 @@ impl Forge for GitLab {
             .file_name(file)
             .contents(content)
             .build()
-            .expect("the upload endpoint has its fields");
+            .context("the upload endpoint lacks a field")?;
         self.send(
             &format!("upload `{file}` to the generic package `{package}` {version}"),
             endpoint,
@@ -869,17 +870,18 @@ impl Forge for GitLab {
                 .direct_asset_path(link.path.as_str())
                 .link_type(LinkType::Package)
                 .build()
-                .expect("a release link has its fields")
+                .context("a release link lacks a field")
         });
+        let links = links.collect::<Result<Vec<_>>>()?;
         let endpoint = CreateRelease::builder()
             .project(self.project())
             .tag_name(release.tag)
             .ref_sha(release.commit)
             .name(release.name)
             .description(release.notes)
-            .assets(links)
+            .assets(links.into_iter())
             .build()
-            .expect("the release endpoint has its fields");
+            .context("the release endpoint lacks a field")?;
         self.send(&format!("create the release `{}`", release.tag), endpoint)
     }
 }

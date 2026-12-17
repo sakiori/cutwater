@@ -373,6 +373,10 @@ impl Config {
 }
 
 /// The JSON Schema of the configuration file, as the repository publishes it.
+#[expect(
+    clippy::expect_used,
+    reason = "a schemars schema is a JSON value, which always serializes"
+)]
 pub fn json_schema() -> String {
     let schema = schemars::schema_for!(Config);
     let mut text = serde_json::to_string_pretty(&schema).expect("a schema serializes to JSON");
