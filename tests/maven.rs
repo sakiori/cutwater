@@ -3,8 +3,7 @@
 //! repository, isolated settings and local repositories of each test's own.
 //! Maven downloads its plugins from Maven Central. The tests are ignored by
 //! default; CI's `test-maven` job runs them with the Maven and the JDK that
-//! `.gitlab/scripts/install-tools.sh` pins, the Maven named by
-//! `CUTWATER_TEST_MVN`.
+//! the job pins, the Maven named by `CUTWATER_TEST_MVN`.
 
 mod common;
 

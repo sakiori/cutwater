@@ -28,9 +28,60 @@ fn write(path: &Path, content: &[u8]) -> Result<()> {
     fs::write(path, content).with_context(|| format!("cannot write {}", path.display()))
 }
 
-/// The cargo-about release the notices are generated with; CI installs the
-/// same one.
-const CARGO_ABOUT_VERSION: &str = "0.9.2";
+/// The cargo-about release the notices are generated with: the one that the
+/// version of the shared CI flow pinned in .gitlab-ci.yml carries, in its
+/// Rust image and its tools component. Raising the flow can raise
+/// cargo-about, so this constant moves in the same change.
+const CARGO_ABOUT_VERSION: &str = "0.9.3";
+
+/// The fields of an unfilled copyright line, which `check_template_fields`
+/// looks for in any letter case: those of the SPDX reference texts, in the
+/// `spdx` release that cargo-about uses, of the licenses that about.toml
+/// accepts, `Copyright (c) <year> <copyright holders>` of MIT, `Copyright (c)
+/// <year> <owner>.` of BSD-3-Clause and `Copyright <year> <owner>` of ISC, and
+/// those of the MIT template that GitHub offers a new repository, `Copyright
+/// (c) [year] [fullname]`. Zlib's reference text has no copyright line;
+/// Apache-2.0's has its `[yyyy] [name of copyright owner]`, or `{yyyy} {name of
+/// copyright owner}` in GitHub's copy, only in the appendix on how to apply
+/// the license, which every copy of it carries; and Unicode-3.0's names its
+/// holder. A substituted reference text of any of them fails
+/// `check_reference_texts`; these fields also catch a template in a crate's own
+/// license file or in a NOTICE file.
+const TEMPLATE_FIELDS: &[&str] = &[
+    "<year>",
+    "<owner>",
+    "<copyright holders>",
+    "[year]",
+    "[fullname]",
+];
+
+/// A crate whose license text in the notices may be the SPDX reference text,
+/// because it ships none of its own: what it ships and why nothing is lost.
+struct ReferenceText {
+    krate: &'static str,
+    license: &'static str,
+    reason: &'static str,
+}
+
+/// The crates whose reference texts the notices accept; none today, since
+/// about.toml clarifies every crate's own license file.
+const REFERENCE_TEXTS: &[ReferenceText] = &[];
+
+/// A line with `TEMPLATE_FIELDS` that a crate's own license file holds as the
+/// crate publishes it, which the notices reproduce.
+struct ShippedTemplate {
+    krate: &'static str,
+    line: &'static str,
+    reason: &'static str,
+}
+
+const SHIPPED_TEMPLATES: &[ShippedTemplate] = &[ShippedTemplate {
+    krate: "http-link",
+    line: "Copyright (c) [year] [fullname]",
+    reason: "http-link 1.0.1 publishes its LICENSE as GitHub's MIT template with the \
+             copyright line unfilled, which the notices reproduce as shipped; no source \
+             file of the crate holds a copyright line",
+}];
 
 /// The notices file and the copy of the toolchain's notices of the standard
 /// library that `notices` writes.
@@ -94,8 +145,11 @@ fn check_accepted(root: &Path) -> Result<()> {
 ///
 /// Fails when a crate's license cannot be read or is not accepted, on any
 /// warning of cargo-about, such as a clarification in `about.toml` whose file
-/// no longer matches, and when a source file of a clarified crate carries a
-/// copyright line the notices lack.
+/// no longer matches, when a source file of a crate carries a copyright line
+/// the notices lack, when a license text is the SPDX reference text that
+/// cargo-about substituted for a crate's own (`check_reference_texts`), and
+/// when the notices carry an unfilled copyright line
+/// (`check_template_fields`).
 fn notices(dir: &Path, target: &str) -> Result<()> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -142,6 +196,8 @@ fn notices(dir: &Path, target: &str) -> Result<()> {
         String::from_utf8(about(&["about.hbs"])?).context("the notices are not UTF-8")?;
     let graph: serde_json::Value = serde_json::from_slice(&about(&["--format", "json"])?)
         .context("cannot parse cargo-about's JSON output")?;
+    let texts = license_texts(&graph)?;
+    check_reference_texts(&texts, REFERENCE_TEXTS)?;
     let mut crates = Vec::new();
     for krate in graph["crates"]
         .as_array()
@@ -172,13 +228,14 @@ fn notices(dir: &Path, target: &str) -> Result<()> {
             crates.push((name.to_string(), version.to_string(), source));
         }
     }
-    let additional = additional_notices(&graph, &crates)?;
+    let additional = additional_notices(&texts, &crates)?;
     text.push_str(&additional);
     check_copyright_lines(&crates, &text)?;
 
     let sysroot = rust_sysroot()?;
     text.push_str(&rust_notices(&sysroot)?);
     text.push_str(&zig_notices(target)?);
+    check_template_fields(&text, &texts, SHIPPED_TEMPLATES)?;
 
     fs::create_dir_all(&dir).with_context(|| format!("cannot create {}", dir.display()))?;
     write(&dir.join(NOTICES), text.as_bytes())?;
@@ -295,35 +352,111 @@ fn flattened(notice: &str) -> String {
     notice.split('\n').collect::<Vec<_>>().join(" ")
 }
 
-/// The section of the notices that carries, for every crate, the copyright
-/// lines of its sources that the license texts cargo-about found for it lack,
-/// with the files that hold them; empty when there are none.
-fn additional_notices(
-    graph: &serde_json::Value,
-    crates: &[(String, String, PathBuf)],
-) -> Result<String> {
-    // The license texts the notices carry for each crate.
-    let mut texts: BTreeMap<(String, String), String> = BTreeMap::new();
+/// A license text of cargo-about's JSON output, once for each crate that
+/// carries it.
+struct LicenseText {
+    krate: String,
+    version: String,
+    license: String,
+    /// The file the text was taken from, or `None` for the SPDX reference
+    /// text that cargo-about substitutes when it finds no text of the license
+    /// among the crate's files.
+    source: Option<String>,
+    text: String,
+}
+
+/// The license texts of cargo-about's JSON output.
+fn license_texts(graph: &serde_json::Value) -> Result<Vec<LicenseText>> {
+    let mut texts = Vec::new();
     for license in graph["licenses"]
         .as_array()
         .context("cargo-about listed no licenses")?
     {
+        let id = license["id"].as_str().unwrap_or_default();
         let text = license["text"].as_str().unwrap_or_default();
+        let source = license["source_path"].as_str();
         for user in license["used_by"].as_array().into_iter().flatten() {
             let krate = &user["crate"];
-            let key = (
-                krate["name"].as_str().unwrap_or_default().to_string(),
-                krate["version"].as_str().unwrap_or_default().to_string(),
-            );
-            let entry = texts.entry(key).or_default();
-            entry.push_str(&text.lines().map(normalized).collect::<Vec<_>>().join(" "));
-            entry.push(' ');
+            texts.push(LicenseText {
+                krate: krate["name"].as_str().unwrap_or_default().to_string(),
+                version: krate["version"].as_str().unwrap_or_default().to_string(),
+                license: id.to_string(),
+                source: source.map(str::to_string),
+                text: text.to_string(),
+            });
         }
+    }
+    Ok(texts)
+}
+
+/// Fails when a license text is a reference text that cargo-about
+/// substituted, one without a source file, for a crate and license that
+/// `exceptions` does not name, and when an exception names a crate and
+/// license that no longer has one, so that none outlives its reason.
+fn check_reference_texts(texts: &[LicenseText], exceptions: &[ReferenceText]) -> Result<()> {
+    let substituted: Vec<&LicenseText> = texts.iter().filter(|t| t.source.is_none()).collect();
+    let mut errors: Vec<String> = substituted
+        .iter()
+        .filter(|t| {
+            !exceptions
+                .iter()
+                .any(|e| e.krate == t.krate && e.license == t.license)
+        })
+        .map(|t| {
+            format!(
+                "{} {}: {} is the SPDX reference text, not the crate's own; \
+                 clarify the crate's license files in about.toml",
+                t.krate, t.version, t.license
+            )
+        })
+        .collect();
+    for exception in exceptions {
+        if !substituted
+            .iter()
+            .any(|t| t.krate == exception.krate && t.license == exception.license)
+        {
+            errors.push(format!(
+                "{}: {} is no longer a reference text; remove its exception ({})",
+                exception.krate, exception.license, exception.reason
+            ));
+        }
+    }
+    if !errors.is_empty() {
+        bail!(
+            "the notices carry license texts that are not the crates' own:\n{}",
+            errors.join("\n")
+        );
+    }
+    Ok(())
+}
+
+/// The section of the notices that carries, for every crate, the copyright
+/// lines of its sources that the license texts cargo-about found for it lack,
+/// with the files that hold them; empty when there are none.
+fn additional_notices(
+    texts: &[LicenseText],
+    crates: &[(String, String, PathBuf)],
+) -> Result<String> {
+    // The license texts the notices carry for each crate.
+    let mut carried_texts: BTreeMap<(&str, &str), String> = BTreeMap::new();
+    for license in texts {
+        let entry = carried_texts
+            .entry((&license.krate, &license.version))
+            .or_default();
+        entry.push_str(
+            &license
+                .text
+                .lines()
+                .map(normalized)
+                .collect::<Vec<_>>()
+                .join(" "),
+        );
+        entry.push(' ');
     }
     let mut section = String::new();
     for (name, version, source) in crates {
-        let carried = texts
-            .get(&(name.clone(), version.clone()))
+        let carried = carried_texts
+            .get(&(name.as_str(), version.as_str()))
             .map(String::as_str)
             .unwrap_or_default();
         let mut notices = notice_files(source)?
@@ -377,6 +510,52 @@ fn check_copyright_lines(crates: &[(String, String, PathBuf)], text: &str) -> Re
         bail!(
             "the notices lack copyright lines of the crates' sources:\n{}",
             missing.join("\n")
+        );
+    }
+    Ok(())
+}
+
+/// Fails when a line of the notices holds a field of `TEMPLATE_FIELDS`, in
+/// any letter case, unless every crate whose license texts hold that line has
+/// it as a `shipped` template, and when a `shipped` template is no longer in
+/// its crate's license texts.
+fn check_template_fields(
+    text: &str,
+    texts: &[LicenseText],
+    shipped: &[ShippedTemplate],
+) -> Result<()> {
+    let holds = |license: &LicenseText, line: &str| license.text.lines().any(|l| l.trim() == line);
+    let mut errors: Vec<String> = text
+        .lines()
+        .enumerate()
+        .filter(|(_, line)| {
+            let lower = line.to_lowercase();
+            if !TEMPLATE_FIELDS.iter().any(|field| lower.contains(field)) {
+                return false;
+            }
+            let line = line.trim();
+            let mut owners = texts.iter().filter(|t| holds(t, line)).peekable();
+            owners.peek().is_none()
+                || !owners.all(|t| shipped.iter().any(|s| s.krate == t.krate && s.line == line))
+        })
+        .map(|(n, line)| format!("line {}: {}", n + 1, line.trim()))
+        .collect();
+    for template in shipped {
+        if !texts
+            .iter()
+            .any(|t| t.krate == template.krate && holds(t, template.line))
+        {
+            errors.push(format!(
+                "{}'s license no longer holds '{}'; remove its exception ({})",
+                template.krate, template.line, template.reason
+            ));
+        }
+    }
+    if !errors.is_empty() {
+        bail!(
+            "the notices carry an unfilled copyright line instead of a crate's notice; \
+             clarify the crate's license files in about.toml:\n{}",
+            errors.join("\n")
         );
     }
     Ok(())
@@ -612,6 +791,135 @@ mod tests {
         for target in ["aarch64-apple-darwin", "x86_64-apple-darwin"] {
             assert_eq!(zig_notices(target).unwrap(), "", "{target}");
         }
+    }
+
+    fn license_text(krate: &str, license: &str, source: Option<&str>, text: &str) -> LicenseText {
+        LicenseText {
+            krate: krate.to_string(),
+            version: "1.0.0".to_string(),
+            license: license.to_string(),
+            source: source.map(str::to_string),
+            text: text.to_string(),
+        }
+    }
+
+    /// A text without a source file is a reference text whatever the
+    /// license, even Zlib's or Apache-2.0's, which have no unfilled
+    /// copyright line to find.
+    #[test]
+    fn a_substituted_reference_text_fails_and_names_the_crate() {
+        for license in ["Apache-2.0", "Zlib", "MIT"] {
+            let texts = [
+                license_text("own", license, Some("LICENSE"), "text"),
+                license_text("substituted", license, None, "text"),
+            ];
+            let error = check_reference_texts(&texts, &[]).unwrap_err().to_string();
+            assert!(
+                error.contains(&format!(
+                    "substituted 1.0.0: {license} is the SPDX reference text"
+                )),
+                "{error}"
+            );
+            assert!(!error.contains("own 1.0.0"), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_named_reference_text_passes() {
+        let texts = [license_text("named", "Apache-2.0", None, "text")];
+        let exceptions = [ReferenceText {
+            krate: "named",
+            license: "Apache-2.0",
+            reason: "ships no license file",
+        }];
+        check_reference_texts(&texts, &exceptions).unwrap();
+    }
+
+    /// An exception for a crate that now has its own text fails, so that
+    /// exceptions do not outlive their reason.
+    #[test]
+    fn an_exception_that_no_longer_applies_fails() {
+        let texts = [license_text("named", "Apache-2.0", Some("LICENSE"), "text")];
+        let exceptions = [ReferenceText {
+            krate: "named",
+            license: "Apache-2.0",
+            reason: "ships no license file",
+        }];
+        let error = check_reference_texts(&texts, &exceptions)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("named: Apache-2.0 is no longer a reference text"),
+            "{error}"
+        );
+    }
+
+    /// The copyright lines of the SPDX reference texts and of GitHub's MIT
+    /// template fail the notices; filled notices and the Apache License's
+    /// appendix pass.
+    #[test]
+    fn a_copyright_template_fails_the_notices() {
+        for line in [
+            "Copyright (c) <year> <copyright holders>",
+            "Copyright (c) <year> <owner>. ",
+            "Copyright <year> <owner> ",
+            "Copyright <YEAR> <OWNER>",
+            "Copyright (c) [year] [fullname]",
+        ] {
+            let text = format!("MIT License\n\n{line}\n\nPermission is hereby granted\n");
+            let texts = [license_text("template", "MIT", Some("LICENSE"), &text)];
+            for texts in [&texts[..], &[]] {
+                let error = check_template_fields(&text, texts, &[])
+                    .unwrap_err()
+                    .to_string();
+                assert!(
+                    error.contains(&format!("line 3: {}", line.trim())),
+                    "{error}"
+                );
+            }
+        }
+        check_template_fields(
+            "ISC License\n\
+             \n\
+             Copyright Amazon.com, Inc. or its affiliates.\n\
+             \n\
+             Copyright [yyyy] [name of copyright owner]\n\
+             Licensed under the Apache License, Version 2.0 (the \"License\");\n",
+            &[],
+            &[],
+        )
+        .unwrap();
+    }
+
+    /// A template that a crate's own license file holds passes for that
+    /// crate only, and its exception fails once the crate's license no
+    /// longer holds it.
+    #[test]
+    fn a_shipped_template_passes_for_its_crate_only() {
+        let line = "Copyright (c) [year] [fullname]";
+        let text = format!("MIT License\n\n{line}\n");
+        let shipped = [ShippedTemplate {
+            krate: "shipped",
+            line,
+            reason: "publishes the template unfilled",
+        }];
+        let own = license_text("shipped", "MIT", Some("LICENSE"), &text);
+        check_template_fields(&text, std::slice::from_ref(&own), &shipped).unwrap();
+
+        let other = license_text("other", "MIT", Some("LICENSE"), &text);
+        let error = check_template_fields(&text, &[own, other], &shipped)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(&format!("line 3: {line}")), "{error}");
+
+        let filled = license_text("shipped", "MIT", Some("LICENSE"), "Copyright (c) 2024 A");
+        let error = check_template_fields("Copyright (c) 2024 A", &[filled], &shipped)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains(&format!("shipped's license no longer holds '{line}'")),
+            "{error}"
+        );
     }
 
     #[test]

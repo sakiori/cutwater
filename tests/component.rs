@@ -1,9 +1,9 @@
 //! The shell steps of the CI/CD component, templates/release.yml, run with
 //! `sh` and `set -e`, as GitLab's runners run a job's script, against local
 //! servers. The tests marked ignored run cosign and shellcheck; CI's
-//! `test-component` job runs them with the tools that
-//! `.gitlab/scripts/install-tools.sh` pins, named by `CUTWATER_TEST_COSIGN`
-//! and `CUTWATER_TEST_SHELLCHECK`.
+//! `test-component` job runs them with the cosign and shellcheck of the
+//! shared CI flow's image, named by `CUTWATER_TEST_COSIGN` and
+//! `CUTWATER_TEST_SHELLCHECK`.
 //! They verify a bundle of Sigstore's conformance suite against the trusted
 //! root it was signed under (tests/fixtures/sigstore), so they reach no
 //! Sigstore service.
@@ -683,7 +683,7 @@ fn cosign() -> PathBuf {
 
 #[test]
 #[ignore = "needs cosign, as CI's test-component job provides"]
-fn pinned_cosign_is_the_one_install_tools_pins() {
+fn pinned_cosign_is_the_one_the_ci_image_carries() {
     let mut server = Server::new();
     let target = host_target();
     let file = match target.as_str() {

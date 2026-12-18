@@ -1,14 +1,16 @@
-# The pipeline of cutwater on GitLab.com.
+# The pipeline of cutwater on GitLab.com, on the shared CI flow of
+# sakiori-oss/ci, whose README describes the components included below and
+# the project settings they rely on.
 #
-# - A merge request pipeline checks the change: formatting, Clippy, unused
-#   dependencies, and the tests, which cargo-nextest runs and which run npm,
-#   pnpm and cargo, with the image's git and with the oldest supported git,
-#   publication to local npm and Cargo registries, Maven's release builds
-#   and deployments, the CI/CD component's steps with cosign, the minimum
-#   supported Rust version, cargo-deny, the crate's package and the
-#   pipeline's scripts, and the Linux release builds when the change can
-#   affect them. cutwater-check, of the CI/CD component, checks its
-#   changesets. A pipeline started by hand runs the same checks.
+# - A merge request pipeline checks the change: the flow's checks
+#   (formatting, Clippy, the tests with cargo-nextest, the minimum supported
+#   Rust version, cargo-deny, unused dependencies with cargo-shear, the
+#   crate's package, the pipeline's scripts), the tests that publish to local
+#   npm and Cargo registries, Maven's release builds and deployments, the
+#   CI/CD component's steps with cosign, the tests against the oldest
+#   supported git, and the Linux release builds when the change can affect
+#   them. cutwater-check, of the CI/CD component, checks its changesets. A
+#   pipeline started by hand runs the same checks.
 # - The release merge request's pipeline builds the four release targets and
 #   runs cutwater-goal, which checks the crate and the npm packages that the
 #   release would publish.
@@ -30,76 +32,63 @@
 # pipeline's commit: a release commit's code publishes itself, and the first
 # release has no earlier one to download. CONTRIBUTING.md, Releasing
 # cutwater, describes the project settings and the credentials this relies on.
+# The release jobs are this project's own: nothing the flow defines builds,
+# signs or publishes a release.
 #
-# The images are pinned by digest, the tools by version and checksum in
-# .gitlab/scripts/install-tools.sh, and Verdaccio with its dependencies in
-# .gitlab/verdaccio. Jobs run on one of the group's x86_64 Linux runners,
-# except the macOS builds and cutwater-publish: a pipeline that GitLab runs
-# for a protected ref, the default branch's and the release merge request's
-# where the project gives it protected runners, on the one tagged linux,
-# which takes protected refs only, the merge queue's other pipelines, which
-# sakiori-merge starts for a head it rebased, on the unprotected one tagged
-# linux-queue, and every other pipeline, the other merge request pipelines
-# among them, on the one tagged linux-check. Apple's SDK may be used only on
-# Apple hardware, so the macOS targets build natively on the group's Apple
-# silicon runner, tagged sakiori-oss-macos, which takes jobs of protected refs
-# only and runs each in a disposable macOS virtual machine. npm's trusted
-# publishing works only on GitLab.com's shared runners, so cutwater-publish
-# runs there.
+# The version of the flow pinned below pins the job image, which it names by
+# tag and digest, so that every job, the release jobs among them, runs the
+# image the version was cut with; the Rust release in it; and every tool the
+# jobs run that its list carries: Node.js and pnpm
+# for the tests, and Rust and cargo-about for the macOS builds, come from its
+# tools component. This file pins only what the flow has no part in: the
+# macOS virtual machine image, the oldest git the tests run with, the JDK,
+# Maven and cargo-http-registry of the tests that run them, and Verdaccio
+# with its dependencies in .gitlab/verdaccio.
+#
+# The flow's pipeline component chooses each pipeline's runner: a pipeline
+# that GitLab runs for a protected ref, the default branch's and the release
+# merge request's where the project gives it protected runners, runs on the
+# group's runner tagged linux, which takes protected refs only, and clones a
+# fresh working copy for each job; the merge queue's other pipelines on the
+# one tagged linux-queue, and every other pipeline on the one tagged
+# linux-check. Apple's SDK may be used only on Apple hardware, so the macOS
+# targets build natively on the group's Apple silicon runner, tagged
+# sakiori-oss-macos, which takes jobs of protected refs only and runs each in
+# a disposable macOS virtual machine. npm's trusted publishing works only on
+# GitLab.com's shared runners, so cutwater-publish runs there.
 #
 # The jobs that check a change and compile Rust compile through kache, the
-# compile cache that the group's Linux runners configure for every job. The
-# merge request pipelines on the unprotected runners read and write one cache
-# that the merge requests of all the group's projects share. The protected
-# runner has a cache of its own, which only the pipelines of protected refs
-# that run these jobs fill: the release merge request's and those started by
-# hand, so it stays mostly empty. The jobs that build or publish a release,
-# the tool job among them, compile without it.
+# compile cache of the group's Linux runners (.kache); the flow's README says
+# which pipelines read and write it. The jobs that build or publish a release
+# restore no cache of the runner's. They could read kache, but the Rust they
+# compile takes under a minute in the tool job and under two in each Linux
+# release build, xtask included, so they compile without it.
 
-workflow:
-  rules:
-    # Merge request pipelines, the default branch's pushes and schedules, and
-    # a branch's pipelines started by hand or by the API run; no other
-    # pipeline does.
-    - if: $CI_COMMIT_TAG
-      when: never
-    - if: $CI_COMMIT_BRANCH && $CI_PIPELINE_SOURCE !~ /^(push|schedule|web|api)$/
-      when: never
-    - if: $CI_COMMIT_BRANCH && $CI_COMMIT_BRANCH != $CI_DEFAULT_BRANCH && $CI_PIPELINE_SOURCE =~ /^(push|schedule)$/
-      when: never
-    # GitLab gives a pipeline protected runners exactly when
-    # CI_COMMIT_REF_PROTECTED is true. The protected runner runs build and
-    # test code, dependencies' build scripts included, beside the jobs that
-    # hold credentials, so each of its jobs clones a fresh working copy.
-    - if: $CI_COMMIT_REF_PROTECTED == "true"
-      variables:
-        LINUX_RUNNER: linux
-        GIT_STRATEGY: clone
-    # The merge queue's pipeline, of a head the queue rebased and lands on
-    # success, runs on slots no other pipeline takes, so a landing never waits
-    # behind other merge requests' checks.
-    - if: $CI_PIPELINE_SOURCE == "merge_request_event" && $GITLAB_USER_LOGIN == "sakiori-merge"
-      variables:
-        LINUX_RUNNER: linux-queue
-    - if: $CI_PIPELINE_SOURCE == "merge_request_event" || $CI_COMMIT_BRANCH
-      variables:
-        LINUX_RUNNER: linux-check
-  # A newer commit never cancels a pipeline: the release commit's pipeline is
-  # the only one that publishes its release.
-  auto_cancel:
-    on_new_commit: none
-
-# The CI/CD component from the pipeline's own commit, as GitLab documents for
-# testing a component in its project: it is included exactly as other
-# projects include it, its inputs checked against its spec.
 include:
+  - component: gitlab.com/sakiori-oss/ci/pipeline@0.5.1
+    inputs:
+      skip:
+        # Merge request pipelines, the default branch's pushes and schedules,
+        # and a branch's pipelines started by hand or by the API run; no other
+        # pipeline does.
+        - if: $CI_COMMIT_TAG
+          when: never
+        - if: $CI_COMMIT_BRANCH && $CI_PIPELINE_SOURCE !~ /^(push|schedule|web|api)$/
+          when: never
+        - if: $CI_COMMIT_BRANCH && $CI_COMMIT_BRANCH != $CI_DEFAULT_BRANCH && $CI_PIPELINE_SOURCE =~ /^(push|schedule)$/
+          when: never
+  - component: gitlab.com/sakiori-oss/ci/rust@0.5.1
+  - component: gitlab.com/sakiori-oss/ci/rust-checks@0.5.1
+  - component: gitlab.com/sakiori-oss/ci/ci-scripts@0.5.1
+  - component: gitlab.com/sakiori-oss/ci/tools@0.5.1
+  # The CI/CD component from the pipeline's own commit, as GitLab documents
+  # for testing a component in its project: it is included exactly as other
+  # projects include it, its inputs checked against its spec.
   - component: $CI_SERVER_FQDN/$CI_PROJECT_PATH/release@$CI_COMMIT_SHA
     inputs:
       image: $RUST_IMAGE
       binary: .tools/bin/cutwater
       prepare:
-        - .gitlab/scripts/install-tools.sh "$TOOLS" node
-        - export PATH="$TOOLS/bin:$PATH"
         # NPM_TOKEN exists only for a package's first publication; npm reads
         # it from the environment when it reads this file.
         - |
@@ -112,6 +101,16 @@ include:
       npm-auth: trusted-publishing
       crates-io-auth: trusted-publishing
 
+# A newer commit cancels no merge request pipeline and no pipeline started by
+# hand, as before the flow. The flow itself keeps a newer commit from
+# cancelling a protected ref's pipeline, which may publish a release, and its
+# rule for the merge queue's pipelines overrides this setting: a newer head
+# cancels the queue's pipeline of an older one, and its first failed job
+# cancels the rest.
+workflow:
+  auto_cancel:
+    on_new_commit: none
+
 stages:
   - build
   - test
@@ -119,115 +118,83 @@ stages:
   - deploy
 
 variables:
-  # Rust 1.100.1 on Debian 13; rust-toolchain.toml names the same release
-  # and the components that rustup adds to it in every job. A release build
-  # adds the target it builds.
-  RUST_IMAGE: rust:1.100.1-trixie@sha256:df62ac7989cb1de3fe91497ed50fdb5148534baafcb75bdabef0a5f7b965f7a2
   # Cirrus Labs' macOS 26 base image with the Xcode Command Line Tools,
   # gitlab-runner and Rosetta.
   MACOS_IMAGE: ghcr.io/cirruslabs/macos-tahoe-base@sha256:4aaa751fa7538902d73c767f27a066fc87e83f183069da4e4b5022863abd4c77
-  CARGO_HOME: $CI_PROJECT_DIR/.cargo
-  CARGO_TERM_COLOR: always
-  CARGO_INCREMENTAL: "0"
-  TOOLS: $CI_PROJECT_DIR/.tools
 
-default:
-  image: $RUST_IMAGE
-  tags:
-    - $LINUX_RUNNER
-
-# The jobs that check a change: in merge request pipelines and pipelines
-# started by hand. The runner's cache keeps Cargo's downloads; kache keeps
-# what they compile.
+# The jobs that check a change, beside the flow's: in merge request pipelines
+# and pipelines started by hand.
 .check:
+  extends: .cargo-cache
   needs: []
   rules:
     - if: $CI_PIPELINE_SOURCE =~ /^(merge_request_event|web|api)$/
-  cache:
-    key:
-      files:
-        - Cargo.lock
-      prefix: $CI_JOB_NAME_SLUG
-    paths:
-      - .cargo/registry/index
-      - .cargo/registry/cache
-
-# Compiles through kache, which the runner configures by KACHE_CONFIG and
-# AWS_SHARED_CREDENTIALS_FILE. Its local store stays out of every runner
-# cache. The daemon uploads what the job compiled; stopping it at the end,
-# passed or failed, sends what is still queued, and its stats show the hit
-# rate in the log. after_script runs in a new shell, so it sets PATH again;
-# neither step fails the job, and the stop gives up after a minute, well
-# within after_script's limit of five.
-.kache:
-  variables:
-    RUSTC_WRAPPER: kache
-    KACHE_CACHE_DIR: $CI_PROJECT_DIR/.kache
-  before_script:
-    - .gitlab/scripts/install-tools.sh "$TOOLS" kache
-    - export PATH="$TOOLS/bin:$PATH"
-  after_script:
-    - export PATH="$TOOLS/bin:$PATH"
-    - kache stats || true
-    - timeout 60 kache daemon stop || true
-
-fmt:
-  extends: .check
-  cache: []
-  script:
-    - cargo fmt --all --check
-
-clippy:
-  extends:
-    - .check
-    - .kache
-  script:
-    - cargo clippy --workspace --all-targets --locked -- -D warnings
 
 # The tests run npm, pnpm and cargo, as the tool does for npm and Cargo
-# units.
+# units; the flow's tools component installs Node.js, with npm, and pnpm of
+# its list.
 .ecosystem-tools:
+  variables: &ecosystem-tools
+    SAKIORI_CI_TOOLS: node pnpm
   before_script:
-    - !reference [.kache, before_script]
-    - .gitlab/scripts/install-tools.sh "$TOOLS" node pnpm
-    - export PATH="$TOOLS/bin:$PATH"
+    - !reference [.tools, before_script]
     - node --version && npm --version && pnpm --version && cargo --version
-    - .gitlab/scripts/install-tools.sh "$TOOLS" cargo-nextest
 
+# The flow's test job, with the ecosystem tools; its extends stay the flow's.
 test:
-  extends:
-    - .check
-    - .kache
-    - .ecosystem-tools
+  variables: *ecosystem-tools
+  before_script: !reference [.ecosystem-tools, before_script]
   script:
     - git --version
     - cargo nextest run --workspace --locked
 
+# The scripts are checked whenever the other checks run.
+ci-scripts:
+  rules:
+    - if: $CI_PIPELINE_SOURCE =~ /^(merge_request_event|web|api)$/
+
 # The tests that publish to real registries on the runner: Verdaccio, pinned
 # with its dependency tree by .gitlab/verdaccio/package-lock.json, and
-# cargo-http-registry, pinned by install-tools.sh. Neither reaches any other
-# registry.
+# cargo-http-registry, built from its crate with the dependencies that the
+# crate's Cargo.lock pins, as crates.io publishes no binary of it. It is
+# built outside the checkout, whose workspace would otherwise claim the
+# crate. Neither reaches any other registry.
 test-registries:
   extends:
     - .check
     - .kache
     - .ecosystem-tools
+  variables:
+    CARGO_HTTP_REGISTRY_VERSION: 0.1.8
+    CARGO_HTTP_REGISTRY_SHA256: 193f465b09986c2c07ae55bf52131fb51ab2cd89c18ebfca1672cf13e7eb92cd
   script:
-    - .gitlab/scripts/install-tools.sh "$TOOLS" cargo-http-registry
+    - |
+      src=$(mktemp -d)
+      curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 --output "$src/crate.tar.gz" \
+        "https://static.crates.io/crates/cargo-http-registry/cargo-http-registry-$CARGO_HTTP_REGISTRY_VERSION.crate"
+      echo "$CARGO_HTTP_REGISTRY_SHA256  $src/crate.tar.gz" | sha256sum --check --strict -
+      tar -xf "$src/crate.tar.gz" -C "$src" --strip-components=1
+      cargo install --locked --quiet --path "$src" --root "$CI_BUILDS_DIR/cargo-http-registry"
     - npm ci --prefix .gitlab/verdaccio --ignore-scripts --no-audit --no-fund
     - export CUTWATER_TEST_VERDACCIO="$CI_PROJECT_DIR/.gitlab/verdaccio/node_modules/.bin/verdaccio"
-    - export CUTWATER_TEST_CARGO_HTTP_REGISTRY="$TOOLS/bin/cargo-http-registry"
+    - export CUTWATER_TEST_CARGO_HTTP_REGISTRY="$CI_BUILDS_DIR/cargo-http-registry/bin/cargo-http-registry"
     - cargo nextest run --locked --test registries --run-ignored only
 
 # The tests that run Maven on the runner, as the Maven adapter does for
 # Maven units: release builds, deployment to a file repository and the
-# questions to it, with Maven and a JDK that install-tools.sh pins. The
-# plugins the tests run come from Maven Central once, into the cached
-# target/tmp/maven-plugins.
+# questions to it, with Maven 3 from Maven Central on Eclipse Temurin 25, the
+# current long-term Java release, each pinned by version and SHA-256 and
+# unpacked outside the checkout. The plugins the tests run come from Maven
+# Central once, into the cached target/tmp/maven-plugins.
 test-maven:
   extends:
     - .check
     - .kache
+  variables:
+    JDK_VERSION: 25.0.5+8
+    JDK_SHA256: 68982529869257d0ee6b824ec5aa270ff8b118bb438670da0b97ebdab178d7fb
+    MAVEN_VERSION: 3.9.16
+    MAVEN_SHA256: 80ffca22aed9e8b9713a232f3394fd81d7f20322df75efdb2b047dbd3e3a23bb
   # The cache keeps the plugins the tests resolve ahead, the one part of the
   # target directory it keeps; a new list of them starts a new cache.
   cache:
@@ -239,12 +206,24 @@ test-maven:
     paths:
       - .cargo/registry/index
       - .cargo/registry/cache
+      - .cargo/git/db
       - target/tmp/maven-plugins/
   script:
-    - .gitlab/scripts/install-tools.sh "$TOOLS" java maven cargo-nextest
-    - export JAVA_HOME="$TOOLS/java" PATH="$TOOLS/bin:$PATH"
-    - mvn --version
-    - export CUTWATER_TEST_MVN="$TOOLS/bin/mvn"
+    - |
+      fetch() { # <url> <sha256> <dir>: the archive, without its top directory, into <dir>
+        curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 --output "$3.tar.gz" "$1"
+        echo "$2  $3.tar.gz" | sha256sum --check --strict -
+        rm -rf "$3" && mkdir -p "$3"
+        tar -xf "$3.tar.gz" -C "$3" --strip-components=1
+        rm "$3.tar.gz"
+      }
+      fetch "https://github.com/adoptium/temurin25-binaries/releases/download/jdk-$(printf %s "$JDK_VERSION" | sed 's/+/%2B/')/OpenJDK25U-jdk_x64_linux_hotspot_$(printf %s "$JDK_VERSION" | tr + _).tar.gz" \
+        "$JDK_SHA256" "$CI_BUILDS_DIR/jdk"
+      fetch "https://repo.maven.apache.org/maven2/org/apache/maven/apache-maven/$MAVEN_VERSION/apache-maven-$MAVEN_VERSION-bin.tar.gz" \
+        "$MAVEN_SHA256" "$CI_BUILDS_DIR/maven"
+    - export JAVA_HOME="$CI_BUILDS_DIR/jdk" PATH="$CI_BUILDS_DIR/jdk/bin:$PATH"
+    - export CUTWATER_TEST_MVN="$CI_BUILDS_DIR/maven/bin/mvn"
+    - '"$CUTWATER_TEST_MVN" --version'
     - cargo nextest run --locked --test maven --run-ignored only
 
 # The tests against the oldest git the README supports, built from source.
@@ -260,6 +239,7 @@ test-git:
     - key: git-$GIT_VERSION-$RUST_IMAGE
       paths:
         - .git-build/
+    # The test job's downloads.
     - key:
         files:
           - Cargo.lock
@@ -267,6 +247,7 @@ test-git:
       paths:
         - .cargo/registry/index
         - .cargo/registry/cache
+        - .cargo/git/db
       policy: pull
   script:
     - |
@@ -284,79 +265,23 @@ test-git:
       git --version | grep -Fqx "git version $GIT_VERSION"
     - cargo nextest run --locked
 
-# Dependencies that no crate of the workspace uses.
-shear:
-  extends: .check
-  script:
-    - .gitlab/scripts/install-tools.sh "$TOOLS" cargo-shear
-    - '"$TOOLS/bin/cargo-shear" --locked'
-
-# Builds the crate with the toolchain that rust-version in Cargo.toml names,
-# the minimum supported Rust version.
-msrv:
-  extends:
-    - .check
-    - .kache
-  script:
-    - version=$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml)
-    - rustup toolchain install "$version" --profile minimal
-    - cargo "+$version" build --workspace --all-targets --locked
-
-# Advisories (the RustSec database), licenses, bans and sources, as deny.toml
-# configures them; also in scheduled pipelines.
-deny:
-  extends: .check
-  rules:
-    - if: $CI_PIPELINE_SOURCE =~ /^(merge_request_event|web|api|schedule)$/
-  cache: []
-  script:
-    - .gitlab/scripts/install-tools.sh "$TOOLS" cargo-deny
-    # cargo-deny tells a yanked version only from cargo's cached index
-    # entries, which a fresh runner lacks; a dry-run update fetches the
-    # current entry of every locked crate without changing Cargo.lock.
-    - cargo update --dry-run
-    - '"$TOOLS/bin/cargo-deny" --locked check'
-
-# Packages the crate as cargo publish does and builds the packaged crate.
-package:
-  extends:
-    - .check
-    - .kache
-  script:
-    - cargo package --locked
-
-# The pipeline's scripts: executable in git, as the jobs run them directly,
-# and clean for shellcheck.
-ci-scripts:
-  extends: .check
-  cache: []
-  script:
-    - |
-      modes=$(git ls-files -s -- '.gitlab/scripts/*.sh')
-      [ -n "$modes" ] || { echo "git lists no script under .gitlab/scripts" >&2; exit 1; }
-      plain=$(printf '%s\n' "$modes" | grep -v '^100755 ' || true)
-      [ -z "$plain" ] || { printf 'not executable in git (git update-index --chmod=+x):\n%s\n' "$plain" >&2; exit 1; }
-    - .gitlab/scripts/install-tools.sh "$TOOLS" shellcheck
-    - '"$TOOLS/bin/shellcheck" .gitlab/scripts/*.sh'
-
 # The CI/CD component's steps, run with sh as GitLab's runners run them;
-# these tests run cosign itself, as install-tools.sh and the component pin
-# it, and shellcheck over the steps.
+# these tests run cosign itself, the release the component pins, and
+# shellcheck over the steps, both of the flow's image.
 test-component:
   extends:
     - .check
     - .kache
   script:
-    - .gitlab/scripts/install-tools.sh "$TOOLS" cosign shellcheck cargo-nextest
-    - export PATH="$TOOLS/bin:$PATH"
-    - export CUTWATER_TEST_COSIGN="$TOOLS/bin/cosign" CUTWATER_TEST_SHELLCHECK="$TOOLS/bin/shellcheck"
+    - export CUTWATER_TEST_COSIGN="$(command -v cosign)" CUTWATER_TEST_SHELLCHECK="$(command -v shellcheck)"
+    - cosign version && shellcheck --version
     - cargo nextest run --locked --test component --run-ignored only
 
 # The executable the CI/CD component's jobs run, built from the pipeline's
-# own commit. Like every job that builds or publishes, it restores no cache
-# and compiles without kache, so that nothing another job's code left in a
-# cache reaches the executable that cutwater-mr and cutwater-publish run with
-# the bot's and the registries' credentials.
+# own commit. Like every job that builds or publishes, it restores no cache,
+# so that nothing another job's code left in the runner's cache reaches the
+# executable that cutwater-mr and cutwater-publish run with the bot's and the
+# registries' credentials, and compiles without kache (above).
 tool:
   stage: build
   needs: []
@@ -400,23 +325,30 @@ cutwater-check:
 cutwater-mr:
   needs:
     - job: tool
+  retry: 0
 
 # The release merge request's check packs the platform packages with the
-# executables of the release builds. The macOS builds exist in its pipeline
-# only when the release branch and the default branch are protected; without
-# them, stage-npm.sh fails and says why.
+# executables of the release builds, and npm with the flow's Node.js packs
+# them. The macOS builds exist in its pipeline only when the release branch
+# and the default branch are protected; without them, stage-npm.sh fails and
+# says why.
 cutwater-goal:
   needs:
     - job: tool
     - job: build-linux
     - job: build-darwin
       optional: true
+  variables:
+    SAKIORI_CI_TOOLS: node
+  before_script:
+    - !reference [.tools, before_script]
+    - !reference [.cutwater-tool, before_script]
 
 # Publication takes the signed archives, which only the push pipeline of the
 # release commit has; any other pipeline's cutwater-publish stages nothing
 # (stage-npm.sh) and only checks: it passes where the release's tag and
 # Release exist and fails where the release is unpublished, as its assets
-# are missing.
+# are missing. npm publishes with the flow's Node.js.
 cutwater-publish:
   needs:
     - job: tool
@@ -424,6 +356,12 @@ cutwater-publish:
     - job: sign
       optional: true
   cache: []
+  retry: 0
+  variables:
+    SAKIORI_CI_TOOLS: node
+  before_script:
+    - !reference [.tools, before_script]
+    - !reference [.cutwater-tool, before_script]
 
 # The release builds and sign work only in the push pipeline of a commit that
 # releases cutwater, as release-decision decides with `cutwater released`, and in
@@ -460,6 +398,9 @@ cutwater-publish:
       - dist/
     expire_in: 30 days
 
+# zig, cargo-zigbuild and cargo-about are the flow's image's, and so is its
+# Rust: the flow's rust component lets rustup download no other, so a
+# rust-toolchain.toml that names another release fails the build.
 build-linux:
   extends: .release-build
   rules:
@@ -475,7 +416,6 @@ build-linux:
           - rust-toolchain.toml
           - src/**/*
           - .gitlab/scripts/build-release.sh
-          - .gitlab/scripts/install-tools.sh
           - .gitlab-ci.yml
           - about.toml
           - about.hbs
@@ -491,18 +431,16 @@ build-linux:
     - !reference [.release-only, script]
     - rustup target add "$TARGET"
     - rustup component add rust-src
-    - .gitlab/scripts/install-tools.sh "$TOOLS" zig cargo-zigbuild cargo-about
-    - export PATH="$TOOLS/bin:$PATH"
     - .gitlab/scripts/build-release.sh "$TARGET"
 
 # Each job runs in a virtual machine cloned from MACOS_IMAGE and deleted
-# after it; the pinned rustup-init installs the toolchain of
-# rust-toolchain.toml into the job's directory. The runner takes jobs of
-# protected refs only: the release commit's, and the release merge
-# request's when the project lets merge request pipelines between protected
-# branches use protected runners. Only Maintainers, the bot among them, push
-# the protected release branch, which cutwater-mr writes from the default
-# branch.
+# after it. The flow's tools component installs rustup's installer that its
+# list pins, the list's Rust, which rust-toolchain.toml names, into the job's
+# directory, and cargo-about. The runner takes jobs of protected refs only:
+# the release commit's, and the release merge request's when the project lets
+# merge request pipelines between protected branches use protected runners.
+# Only Maintainers, the bot among them, push the protected release branch,
+# which cutwater-mr writes from the default branch.
 build-darwin:
   extends: .release-build
   image: $MACOS_IMAGE
@@ -515,6 +453,7 @@ build-darwin:
         - .cutwater/versions.toml
   variables:
     RUSTUP_HOME: $CI_PROJECT_DIR/.rustup
+    SAKIORI_CI_TOOLS: rust cargo-about
   parallel:
     matrix:
       - TARGET:
@@ -527,23 +466,21 @@ build-darwin:
         *) echo "the macOS builds run only for protected refs" >&2; exit 1 ;;
       esac
     - !reference [.release-only, script]
-    - .gitlab/scripts/install-tools.sh "$TOOLS" rustup cargo-about
-    - '"$TOOLS/bin/rustup-init" -y --quiet --no-modify-path --profile minimal --default-toolchain none'
-    - export PATH="$CARGO_HOME/bin:$TOOLS/bin:$PATH"
-    - rustup toolchain install
+    - !reference [.tools, before_script]
     - rustup target add "$TARGET"
     - rustup component add rust-src
     - .gitlab/scripts/build-release.sh "$TARGET"
 
 # Signs SHA256SUMS over the release archives with the GitLab ID token of the
 # default branch's pipeline, the identity the CI/CD component verifies. It
-# runs no build code. It is not the only job whose ID token Sigstore accepts:
-# cutwater-publish holds one for npm's provenance, and Sigstore's certificates
-# name the pipeline's configuration, not the job, so both sign with the same
-# identity.
+# runs no build code; cosign is the flow's image's. It is not the only job
+# whose ID token Sigstore accepts: cutwater-publish holds one for npm's
+# provenance, and Sigstore's certificates name the pipeline's configuration,
+# not the job, so both sign with the same identity.
 sign:
   stage: sign
   interruptible: false
+  retry: 0
   cache: []
   rules:
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_PIPELINE_SOURCE == "push"
@@ -560,8 +497,6 @@ sign:
       aud: sigstore
   script:
     - !reference [.release-only, script]
-    - .gitlab/scripts/install-tools.sh "$TOOLS" cosign
-    - export PATH="$TOOLS/bin:$PATH"
     - .gitlab/scripts/sign.sh
   artifacts:
     paths:
