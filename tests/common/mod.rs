@@ -220,9 +220,9 @@ fn isolated(mut cmd: Command, dir: &Path) -> Command {
 /// Registries that hold the given versions, answered by `npm` and `cargo`
 /// stand-ins put first on the `PATH`: `npm view <name> versions --json`,
 /// `npm view <name> dist-tags --json` and `cargo info <name>[@<version>]`
-/// answer as the real tools do, and `npm publish <archive>` and `cargo
-/// publish --package <name>` add the version they publish, unless the
-/// package is set to fail. Every other command goes to the real tool. Each
+/// answer as the real tools do, unless a Cargo query is set to fail, and
+/// `npm publish <archive>` and `cargo publish --package <name>` add the
+/// version they publish, unless the package is set to fail. Every other command goes to the real tool. Each
 /// query and publication is logged, and so is every Cargo registry token
 /// each stand-in receives.
 pub struct Registry {
@@ -291,6 +291,7 @@ exec '{}' "$@"
   spec=$2; name=${{spec%%@*}}; version=
   case "$spec" in *@*) version=${{spec#*@}};; esac
   file="{data}/$name"
+  if [ -f "$file.unanswered" ]; then cat "$file.unanswered" >&2; exit 101; fi
   missing() {{ echo "error: could not find \`$spec\` in registry \`https://github.com/rust-lang/crates.io-index\`" >&2; exit 101; }}
   [ -f "$file" ] || missing
   if [ -n "$version" ]; then
@@ -333,6 +334,13 @@ exec '{cargo}' "$@"
         let mut path = self.file(name).into_os_string();
         path.push(".fail");
         std::fs::write(path, format!("{message}\n")).unwrap();
+    }
+
+    /// Makes `cargo info` of `name` fail with the standard error `stderr`.
+    pub fn unanswered(&self, name: &str, stderr: &str) {
+        let mut path = self.file(name).into_os_string();
+        path.push(".unanswered");
+        std::fs::write(path, stderr).unwrap();
     }
 
     pub fn recover(&self, name: &str) {

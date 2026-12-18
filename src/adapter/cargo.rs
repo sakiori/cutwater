@@ -318,7 +318,7 @@ impl Adapter for Cargo {
                 } else if stderr.contains(&format!("could not find `{spec}`")) {
                     Answer::NotListed
                 } else {
-                    Answer::Unknown(format!("`cargo info {spec}`: {}", stderr.trim()))
+                    Answer::Unknown(format!("`cargo info {spec}`: {}", cargo_errors(&stderr)))
                 })
             };
             let mut answer = Publication {
@@ -429,7 +429,10 @@ impl Adapter for Cargo {
                     .iter()
                     .map(|query| query.unit.name.clone())
                     .collect(),
-                message: format!("`cargo package` failed: {}", cargo_errors(&output)),
+                message: format!(
+                    "`cargo package` failed: {}",
+                    cargo_errors(&super::tool_message(&output))
+                ),
             }],
         })
     }
@@ -476,7 +479,7 @@ impl Adapter for Cargo {
         Ok(published(if output.status.success() {
             PublishOutcome::Published
         } else {
-            let message = cargo_errors(&output);
+            let message = cargo_errors(&super::tool_message(&output));
             if already_published(&message) {
                 PublishOutcome::AlreadyPresent { message }
             } else {
@@ -568,16 +571,18 @@ fn packages_together(found: &Version) -> bool {
     }
 }
 
-/// What a failed cargo said from its first error on, without the progress
-/// and warnings before it.
-fn cargo_errors(output: &std::process::Output) -> String {
-    let message = super::tool_message(output);
+/// What a failed cargo said, `message`, from its first error on, without
+/// the warnings and the status lines before it: its progress, and the
+/// `Blocking waiting for file lock on …` it prints while another cargo holds
+/// a lock it needs.
+pub(super) fn cargo_errors(message: &str) -> String {
+    let message = message.trim();
     match message
         .match_indices("error")
         .find(|(at, _)| *at == 0 || message[..*at].ends_with('\n'))
     {
         Some((at, _)) => message[at..].to_string(),
-        None => message,
+        None => message.to_string(),
     }
 }
 
@@ -947,9 +952,10 @@ fn metadata(root: &Path, manifest: &Path, cargo: Option<&Path>) -> Result<Metada
                  or turn Cargo discovery off",
             )
         }
-        cargo_metadata::Error::CargoMetadata { stderr } => {
-            AdapterError::new(file, format!("`cargo metadata` failed: {}", stderr.trim()))
-        }
+        cargo_metadata::Error::CargoMetadata { stderr } => AdapterError::new(
+            file,
+            format!("`cargo metadata` failed: {}", cargo_errors(&stderr)),
+        ),
         err => AdapterError::new(file, format!("`cargo metadata` failed: {err}")),
     })
 }
@@ -1156,6 +1162,18 @@ mod tests {
             err.message.contains("`cargo metadata` failed"),
             "{}",
             err.message
+        );
+    }
+
+    #[test]
+    fn cargo_errors_leave_out_what_comes_before_them() {
+        assert_eq!(
+            cargo_errors(
+                "    Blocking waiting for file lock on package cache\n    Updating crates.io \
+                 index\nwarning: unused manifest key: package.extra\nerror: failed to select a \
+                 version\n\nCaused by:\n  no matching package\n"
+            ),
+            "error: failed to select a version\n\nCaused by:\n  no matching package"
         );
     }
 

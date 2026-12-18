@@ -535,6 +535,35 @@ fn only_new_units_seed_nothing() {
 }
 
 #[test]
+fn cargo_waiting_for_a_lock_is_not_the_problem() {
+    let repo = Repo::new();
+    repo.write(
+        "Cargo.toml",
+        "[package]\nname = \"tool\"\nversion = \"0.2.0\"\nedition = \"2024\"\npublish = [\"fake\"]\n",
+    );
+    repo.write("src/main.rs", "fn main() {}\n");
+    repo.commit("a crate");
+    // Cargo says that it waits while another cargo holds the package cache,
+    // and fails only after that.
+    let registry = Registry::new(&[]);
+    registry.unanswered(
+        "tool",
+        "    Blocking waiting for file lock on package cache\n    \
+         Updating `fake` index\nerror: failed to get `tool` as a dependency\n",
+    );
+    repo.cutwater()
+        .arg("init")
+        .env("PATH", registry.path())
+        .assert()
+        .code(2)
+        .stderr(contains(
+            "unit `tool`: the Cargo registry `fake` could not be asked: `cargo info tool@0.2.0`: \
+             error: failed to get `tool` as a dependency\n",
+        ))
+        .stderr(contains("Blocking").not());
+}
+
+#[test]
 fn cargo_asks_with_the_repository_configuration() {
     let repo = Repo::new();
     repo.write(

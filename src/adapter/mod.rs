@@ -693,13 +693,13 @@ pub fn refresh(root: &Path, lockfile: &Lockfile) -> Result<(), AdapterError> {
             AdapterError::new(&lockfile.path, problem)
         })?;
     if !output.status.success() {
+        let mut message = tool_message(&output);
+        if tool == "cargo" {
+            message = cargo::cargo_errors(&message);
+        }
         return Err(AdapterError::new(
             &lockfile.path,
-            format!(
-                "`{}` failed: {}",
-                lockfile.command.join(" "),
-                tool_message(&output)
-            ),
+            format!("`{}` failed: {message}", lockfile.command.join(" ")),
         ));
     }
     Ok(())
