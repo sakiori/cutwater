@@ -69,7 +69,7 @@
 # release build, xtask included, so they compile without it.
 
 include:
-  - component: gitlab.com/sakiori-oss/ci/pipeline@0.8.0
+  - component: gitlab.com/sakiori-oss/ci/pipeline@0.9.0
     inputs:
       skip:
         # Merge request pipelines, the default branch's pushes and schedules,
@@ -81,14 +81,14 @@ include:
           when: never
         - if: $CI_COMMIT_BRANCH && $CI_COMMIT_BRANCH != $CI_DEFAULT_BRANCH && $CI_PIPELINE_SOURCE =~ /^(push|schedule)$/
           when: never
-  - component: gitlab.com/sakiori-oss/ci/rust@0.8.0
-  - component: gitlab.com/sakiori-oss/ci/rust-checks@0.8.0
+  - component: gitlab.com/sakiori-oss/ci/rust@0.9.0
+  - component: gitlab.com/sakiori-oss/ci/rust-checks@0.9.0
     inputs:
       # The tests run npm, pnpm and cargo, as the tool does for npm and Cargo
       # units.
       test-tools: [node, pnpm]
-  - component: gitlab.com/sakiori-oss/ci/ci-scripts@0.8.0
-  - component: gitlab.com/sakiori-oss/ci/tools@0.8.0
+  - component: gitlab.com/sakiori-oss/ci/ci-scripts@0.9.0
+  - component: gitlab.com/sakiori-oss/ci/tools@0.9.0
   # The CI/CD component from the pipeline's own commit, as GitLab documents
   # for testing a component in its project: it is included exactly as other
   # projects include it, its inputs checked against its spec.
