@@ -47,12 +47,25 @@ run = ["cargo update --dry-run", "cargo deny --locked check"]
 description = "Find dependencies that no crate of the workspace uses"
 run = "cargo shear --locked"
 
+# Every crate of the workspace that can be published, the workspace's default members or not. cargo
+# package alone would take an unpublishable crate too (`publish = false`), and fail where another
+# crate it packages depends on that one. The arguments go through xargs: zsh, which mise may be set
+# to run tasks in, does not split an unquoted variable into words.
 ["rust:package"]
-description = "Package the crate as cargo publish does and build the packaged crate"
-run = "cargo package --locked"
+description = "Package each crate that can be published as cargo publish does and build the packaged crates"
+run = '''
+set -eu
+metadata=$(cargo metadata --no-deps --format-version 1 --locked)
+crates=$(printf '%s\n' "$metadata" | jq -r '.packages[] | select(.publish != []) | "--package=" + .name')
+if [ -z "$crates" ]; then
+  echo "Nothing to package: every crate of the workspace sets publish = false."
+  exit 0
+fi
+printf '%s\n' "$crates" | xargs cargo package --locked
+'''
 
 # One after another, in the order of the jobs, and stops at the first that fails. The last,
-# rust:package, refuses a tree with uncommitted changes, as cargo package does.
+# rust:package, refuses uncommitted changes to a crate it packages, as cargo package does.
 ["rust:check"]
 description = "Run every check of the workspace; the last one wants every change committed"
 run = [
