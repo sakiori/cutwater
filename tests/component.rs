@@ -479,6 +479,188 @@ fn publish_job_has_a_timeout_and_the_id_tokens_of_its_authentication() {
     assert!(!TEMPLATE.contains("trusted_publishing/tokens"));
 }
 
+/// The one item of a job's `script` in the template.
+fn script(job: &str) -> String {
+    let jobs = jobs();
+    let [item] = jobs[job]["script"]
+        .as_array()
+        .unwrap_or_else(|| panic!("`{job}` has a script"))
+        .as_slice()
+    else {
+        panic!("the script of `{job}` is one item");
+    };
+    item.as_str().expect("a script line").to_string()
+}
+
+/// A job whose `cutwater` records its arguments and writes `dotenv` to the
+/// file `released --dotenv` names.
+fn released_job(dotenv: &str) -> Job {
+    let job = Job::new();
+    job.fake(
+        "cutwater",
+        &format!(
+            "echo \"$*\" >> ../log\n[ \"$1 $2\" = 'released --dotenv' ] || exit 9\nprintf '{dotenv}' > \"$3\"\n"
+        ),
+    );
+    job
+}
+
+/// `cutwater-released` reports what `cutwater released --dotenv` writes in a
+/// push pipeline of the default branch.
+#[test]
+fn released_job_reports_the_tool_s_answer_in_a_push_pipeline() {
+    let jobs = jobs();
+    let released = &jobs["cutwater-released"];
+    assert_eq!(released["extends"], ".cutwater-tool");
+    assert_eq!(released["stage"], ".pre");
+    assert_eq!(
+        released["rules"],
+        serde_json::json!([{ "if": "$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH" }])
+    );
+    let file = released["artifacts"]["reports"]["dotenv"]
+        .as_str()
+        .expect("a dotenv report");
+    let answer =
+        "CUTWATER_RELEASED=true\nCUTWATER_RELEASED_VERSION=1.4.0\nCUTWATER_RELEASED_TAG=v1.4.0\n";
+    let job = released_job(&answer.replace('\n', "\\n"));
+    let output = job.run(
+        &script("cutwater-released"),
+        &[("CI_PIPELINE_SOURCE", "push")],
+    );
+    assert_success(&output);
+    assert_eq!(
+        std::fs::read_to_string(job.path("project").join(file)).unwrap(),
+        answer
+    );
+    assert_eq!(
+        std::fs::read_to_string(job.path("log")).unwrap(),
+        format!("released --dotenv {file}\n")
+    );
+    assert!(stdout(&output).ends_with(answer), "{}", stdout(&output));
+}
+
+/// A failure of the tool fails the job: it must not pass with an empty or a
+/// stale answer.
+#[test]
+fn released_job_fails_when_the_tool_fails() {
+    let job = Job::new();
+    job.fake("cutwater", "exit 2\n");
+    let output = job.run(
+        &script("cutwater-released"),
+        &[("CI_PIPELINE_SOURCE", "push")],
+    );
+    assert!(!output.status.success(), "{}", stdout(&output));
+}
+
+/// A scheduled pipeline, or one started by hand or by the API, releases
+/// nothing, even on a release commit: the job does not ask the tool.
+#[test]
+fn released_job_reports_false_in_a_pipeline_that_is_not_a_push() {
+    for source in ["web", "api", "schedule"] {
+        let job = released_job("CUTWATER_RELEASED=true\\n");
+        let output = job.run(
+            &script("cutwater-released"),
+            &[("CI_PIPELINE_SOURCE", source)],
+        );
+        assert_success(&output);
+        assert_eq!(
+            std::fs::read_to_string(job.path("project/cutwater-released.env")).unwrap(),
+            "CUTWATER_RELEASED=false\n",
+            "{source}"
+        );
+        assert!(!job.path("log").exists(), "{source}: cutwater ran");
+        assert!(
+            stdout(&output).contains(&format!("this is a {source} pipeline")),
+            "{}",
+            stdout(&output)
+        );
+    }
+}
+
+/// The script of `.cutwater-release`, followed by the work of the job that
+/// takes it, in a pipeline of `branch` with CUTWATER_RELEASED as `released`.
+fn guarded(branch: Option<&str>, released: Option<&str>) -> Output {
+    let mut env = vec![("CI_DEFAULT_BRANCH", "main")];
+    env.extend(branch.map(|branch| ("CI_COMMIT_BRANCH", branch)));
+    env.extend(released.map(|released| ("CUTWATER_RELEASED", released)));
+    let job = Job::new();
+    Command::new("sh")
+        .arg("-c")
+        .arg(format!(
+            "set -e\n{}\necho 'the job works'\n",
+            script(".cutwater-release")
+        ))
+        .current_dir(job.path("project"))
+        .env_remove("CI_COMMIT_BRANCH")
+        .env_remove("CUTWATER_RELEASED")
+        .envs(env)
+        .output()
+        .unwrap()
+}
+
+/// On the default branch the guard lets the job of a release commit work,
+/// ends the job of any other commit successfully, and fails a job that the
+/// report of `cutwater-released` did not reach, naming what it lacks.
+#[test]
+fn release_guard_decides_on_the_default_branch() {
+    let output = guarded(Some("main"), Some("true"));
+    assert_success(&output);
+    assert_eq!(stdout(&output), "the job works\n");
+
+    let output = guarded(Some("main"), Some("false"));
+    assert_success(&output);
+    assert_eq!(
+        stdout(&output),
+        "this commit releases nothing, so this job has nothing to do\n"
+    );
+
+    for released in [None, Some("yes")] {
+        let output = guarded(Some("main"), released);
+        assert_failure(&output, "add needs: cutwater-released");
+        assert_eq!(stdout(&output), "", "{released:?}");
+    }
+}
+
+/// Off the default branch, as in a merge request pipeline, which has no
+/// CI_COMMIT_BRANCH, the job works whatever the variable holds.
+#[test]
+fn release_guard_is_silent_off_the_default_branch() {
+    for branch in [None, Some("feature")] {
+        for released in [None, Some("false"), Some("true")] {
+            let output = guarded(branch, released);
+            assert_success(&output);
+            assert_eq!(
+                stdout(&output),
+                "the job works\n",
+                "{branch:?} {released:?}"
+            );
+            assert_eq!(stderr(&output), "", "{branch:?} {released:?}");
+        }
+    }
+}
+
+/// The rule of `.cutwater-release`, and what both projects that use the
+/// component set by hand before it did: the jobs that change something
+/// outside the pipeline are not run again by GitLab, and the jobs that run
+/// the tool on the default branch restore no cache.
+#[test]
+fn release_rule_and_the_retry_and_cache_of_the_default_branch_jobs() {
+    let jobs = jobs();
+    assert_eq!(
+        jobs[".cutwater-release"]["rules"],
+        serde_json::json!([{
+            "if": "$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_PIPELINE_SOURCE == \"push\"",
+            "changes": [".cutwater/versions.toml"]
+        }])
+    );
+    for job in ["cutwater-mr", "cutwater-publish"] {
+        assert_eq!(jobs[job]["retry"], 0, "{job}");
+    }
+    for job in ["cutwater-mr", "cutwater-publish", "cutwater-released"] {
+        assert_eq!(jobs[job]["cache"], serde_json::json!([]), "{job}");
+    }
+}
+
 fn cosign() -> PathBuf {
     PathBuf::from(std::env::var_os("CUTWATER_TEST_COSIGN").unwrap_or_else(|| {
         panic!("CUTWATER_TEST_COSIGN names no cosign; see the module's comment")
@@ -551,10 +733,15 @@ fn steps_pass_shellcheck() {
         panic!("CUTWATER_TEST_SHELLCHECK names no shellcheck; see the module's comment")
     });
     let job = Job::new();
-    let output = Command::new(shellcheck)
-        .arg("--shell=sh")
-        .arg(job.path("steps.sh"))
-        .output()
-        .unwrap();
-    assert_success(&output);
+    for name in ["cutwater-released", ".cutwater-release"] {
+        std::fs::write(job.path(name), script(name)).unwrap();
+    }
+    for file in ["steps.sh", "cutwater-released", ".cutwater-release"] {
+        let output = Command::new(&shellcheck)
+            .arg("--shell=sh")
+            .arg(job.path(file))
+            .output()
+            .unwrap();
+        assert_success(&output);
+    }
 }

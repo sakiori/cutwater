@@ -228,6 +228,45 @@ fn released_names_the_units_of_the_release_commit() {
     );
 }
 
+/// `released --dotenv` writes the answer for CI beside what it prints: with
+/// units under several tags the first variable alone, and none of the
+/// release's when a later commit releases nothing.
+#[test]
+fn released_writes_whether_the_commit_releases_as_dotenv() {
+    let (repo, _, _) = workspace();
+    repo.cutwater()
+        .args(["released", "--dotenv", "released.env"])
+        .assert()
+        .success()
+        .stdout("core 2.0.0 npm\napi 1.4.3 npm\n");
+    assert_eq!(repo.read("released.env"), "CUTWATER_RELEASED=true\n");
+    repo.remove("released.env");
+    repo.write("README.md", "# acme\n");
+    repo.commit("Document");
+    repo.cutwater()
+        .args(["released", "--dotenv", "released.env"])
+        .assert()
+        .success()
+        .stdout("");
+    assert_eq!(repo.read("released.env"), "CUTWATER_RELEASED=false\n");
+}
+
+/// A commit that releases one tag, here a fixed group's, names its version
+/// and tag too.
+#[test]
+fn released_names_the_version_and_tag_of_a_single_release_as_dotenv() {
+    let (repo, _) = fixed_group();
+    repo.cutwater()
+        .args(["released", "--dotenv", "released.env"])
+        .assert()
+        .success()
+        .stdout("ui 2.2.0 npm\nweb 2.2.0 npm\n");
+    assert_eq!(
+        repo.read("released.env"),
+        "CUTWATER_RELEASED=true\nCUTWATER_RELEASED_VERSION=2.2.0\nCUTWATER_RELEASED_TAG=v2.2.0\n"
+    );
+}
+
 #[test]
 fn retry_publishes_only_what_is_missing() {
     let (repo, _, release) = workspace();
@@ -295,8 +334,10 @@ fn dependent_of_a_failed_unit_waits() {
     assert_eq!(record["tags"][0]["state"], json!("incomplete"));
 }
 
-#[test]
-fn fixed_group_is_tagged_once_complete() {
+/// An npm workspace whose `ui` and `web` form the fixed group `ui-kit`,
+/// released as 2.1.0 and then, by the commit at HEAD, as 2.2.0 under the one
+/// tag `v2.2.0`. Returns the repository and the release commit.
+fn fixed_group() -> (Repo, String) {
     let repo = Repo::with(
         "[npm]\ndiscover = true\n\n[[group]]\nname = \"ui-kit\"\nunits = [\"ui\", \"web\"]\n",
         &[
@@ -327,6 +368,12 @@ fn fixed_group_is_tagged_once_complete() {
         "# web\n\n## 2.2.0\n\nNo changes in this release.\n",
     );
     let release = repo.commit("Release");
+    (repo, release)
+}
+
+#[test]
+fn fixed_group_is_tagged_once_complete() {
+    let (repo, release) = fixed_group();
     let registry = Registry::new(&[("ui", &["2.1.0"]), ("web", &["2.1.0"])]);
     registry.fail("web", "npm error code E500");
     let mut gitlab = GitLab::new();

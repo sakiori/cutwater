@@ -19,7 +19,7 @@
 #   release would publish.
 # - A pipeline of the default branch runs cutwater-mr, which keeps the
 #   release merge request, and cutwater-publish. In the push pipeline of a
-#   release commit, which `cutwater released` names in release-decision, the
+#   release commit, which `cutwater released` names in cutwater-released, the
 #   four targets are built, SHA256SUMS over their archives is signed, and
 #   cutwater-publish publishes the crate, the npm packages and the archives,
 #   then tags the commit <version> and creates the GitLab Release. Any other
@@ -261,28 +261,16 @@ tool:
       - .tools/bin/cutwater
     expire_in: 30 days
 
-# Whether the pipeline's commit releases cutwater: `cutwater released` names
-# the units whose release commit it is, and CUTWATER_RELEASE in the dotenv
-# report carries the answer to the release builds, sign and cutwater-publish,
-# which alone depend on it. It deepens a shallow clone from origin, which can
-# fail on its own, so cutwater-mr does not wait for it.
-release-decision:
+# Whether the pipeline releases its commit: the component's job, whose
+# CUTWATER_RELEASED carries the answer to the release builds, sign and
+# cutwater-publish, which alone depend on it. The component puts it in the
+# stage .pre; here it runs the executable of the tool job, so after that job
+# and in its stage. It deepens a shallow clone from origin, which can fail on
+# its own, so cutwater-mr does not wait for it.
+cutwater-released:
   stage: build
   needs:
     - job: tool
-  cache: []
-  rules:
-    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
-  script:
-    - |
-      released=$(.tools/bin/cutwater released)
-      printf '%s\n' "$released"
-      release=false
-      [ -z "$released" ] || release=true
-      echo "CUTWATER_RELEASE=$release" > release.env
-  artifacts:
-    reports:
-      dotenv: release.env
 
 cutwater-check:
   needs:
@@ -291,7 +279,6 @@ cutwater-check:
 cutwater-mr:
   needs:
     - job: tool
-  retry: 0
 
 # The release merge request's check packs the platform packages with the
 # executables of the release builds, and npm with the flow's Node.js packs
@@ -318,11 +305,9 @@ cutwater-goal:
 cutwater-publish:
   needs:
     - job: tool
-    - job: release-decision
+    - job: cutwater-released
     - job: sign
       optional: true
-  cache: []
-  retry: 0
   variables:
     SAKIORI_CI_TOOLS: node
   before_script:
@@ -330,21 +315,14 @@ cutwater-publish:
     - !reference [.cutwater-tool, before_script]
 
 # The release builds and sign work only in the push pipeline of a commit that
-# releases cutwater, as release-decision decides with `cutwater released`, and in
-# the release merge request's pipeline, which builds for cutwater-goal. Their
-# rules create them in default branch pipelines only for a push that changes
-# the version manifest, which every release commit's push does: GitLab
-# decides on jobs before any job runs, so no rule can ask the tool, but a
-# push that leaves the manifest alone releases nothing, and the macOS runner
-# then starts no virtual machine. A pipeline started by hand or by the API
-# never builds or signs a release.
-.release-only:
-  script:
-    - |
-      if [ "${CI_COMMIT_BRANCH:-}" = "$CI_DEFAULT_BRANCH" ] && [ "${CUTWATER_RELEASE:-}" != true ]; then
-        echo "this commit releases nothing, so nothing is built or signed"
-        exit 0
-      fi
+# releases cutwater, as cutwater-released says, and in the release merge
+# request's pipeline, which builds for cutwater-goal. They take the rule and
+# the first line of their script from the component's .cutwater-release: the
+# rule creates them in default branch pipelines only for a push that changes
+# the version manifest, which every release commit's push does, so that the
+# macOS runner starts no virtual machine for any other push, and the line
+# ends them at once when such a push releases nothing. A pipeline started by
+# hand or by the API never builds or signs a release.
 
 # The release builds, by .gitlab/scripts/build-release.sh, with the
 # third-party notices that xtask writes with cargo-about and the toolchain's
@@ -354,7 +332,7 @@ cutwater-publish:
 .release-build:
   stage: build
   needs:
-    - job: release-decision
+    - job: cutwater-released
       optional: true
   interruptible: false
   timeout: 1h
@@ -371,9 +349,7 @@ build-linux:
   extends: .release-build
   rules:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_SOURCE_BRANCH_NAME == "cutwater/release" && $CI_MERGE_REQUEST_SOURCE_PROJECT_ID == $CI_PROJECT_ID && $CI_MERGE_REQUEST_PROJECT_ID == $CI_PROJECT_ID
-    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_PIPELINE_SOURCE == "push"
-      changes:
-        - .cutwater/versions.toml
+    - !reference [.cutwater-release, rules]
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
       changes:
         paths:
@@ -394,7 +370,7 @@ build-linux:
           - x86_64-unknown-linux-musl
           - aarch64-unknown-linux-musl
   script:
-    - !reference [.release-only, script]
+    - !reference [.cutwater-release, script]
     - rustup target add "$TARGET"
     - rustup component add rust-src
     - .gitlab/scripts/build-release.sh "$TARGET"
@@ -414,9 +390,7 @@ build-darwin:
     - sakiori-oss-macos
   rules:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_SOURCE_BRANCH_NAME == "cutwater/release" && $CI_MERGE_REQUEST_SOURCE_PROJECT_ID == $CI_PROJECT_ID && $CI_MERGE_REQUEST_PROJECT_ID == $CI_PROJECT_ID && $CI_MERGE_REQUEST_SOURCE_BRANCH_PROTECTED == "true" && $CI_MERGE_REQUEST_TARGET_BRANCH_PROTECTED == "true"
-    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_PIPELINE_SOURCE == "push"
-      changes:
-        - .cutwater/versions.toml
+    - !reference [.cutwater-release, rules]
   variables:
     RUSTUP_HOME: $CI_PROJECT_DIR/.rustup
     SAKIORI_CI_TOOLS: rust cargo-about
@@ -431,7 +405,7 @@ build-darwin:
         true-*-* | *-true-true) ;;
         *) echo "the macOS builds run only for protected refs" >&2; exit 1 ;;
       esac
-    - !reference [.release-only, script]
+    - !reference [.cutwater-release, script]
     - !reference [.tools, before_script]
     - rustup target add "$TARGET"
     - rustup component add rust-src
@@ -449,11 +423,9 @@ sign:
   retry: 0
   cache: []
   rules:
-    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_PIPELINE_SOURCE == "push"
-      changes:
-        - .cutwater/versions.toml
+    - !reference [.cutwater-release, rules]
   needs:
-    - job: release-decision
+    - job: cutwater-released
     - job: build-linux
       artifacts: true
     - job: build-darwin
@@ -462,7 +434,7 @@ sign:
     SIGSTORE_ID_TOKEN:
       aud: sigstore
   script:
-    - !reference [.release-only, script]
+    - !reference [.cutwater-release, script]
     - .gitlab/scripts/sign.sh
   artifacts:
     paths:

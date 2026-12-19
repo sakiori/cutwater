@@ -129,6 +129,12 @@ pub struct ReleasedArgs {
     /// Print the commit and its released units, with their tags, as JSON.
     #[arg(long)]
     pub json: bool,
+    /// Also write the answer to this file as variables for CI, a GitLab
+    /// dotenv report: `CUTWATER_RELEASED`, `true` or `false`, and, when the
+    /// commit releases exactly one tag, `CUTWATER_RELEASED_VERSION` and
+    /// `CUTWATER_RELEASED_TAG`.
+    #[arg(long, value_name = "FILE")]
+    pub dotenv: Option<std::path::PathBuf>,
 }
 
 #[derive(Debug, Args)]

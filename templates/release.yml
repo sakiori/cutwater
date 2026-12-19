@@ -307,12 +307,16 @@ cutwater-goal:
 
 # Default branch pipelines, one `mr` at a time; the project sets the
 # resource group to process the oldest pipeline first. A newer pipeline never
-# cancels it.
+# cancels it. Like `cutwater-publish`, it changes something outside the
+# pipeline, so GitLab does not run it again by itself when it fails, and it
+# restores no cache, as it runs with the bot's credentials.
 cutwater-mr:
   extends: .cutwater-tool
   stage: $[[ inputs.mr-stage ]]
   needs: []
   interruptible: false
+  retry: 0
+  cache: []
   resource_group: cutwater-mr
   environment:
     name: $[[ inputs.mr-environment ]]
@@ -335,6 +339,8 @@ cutwater-publish:
   tags: $[[ inputs.publish-tags ]]
   timeout: $[[ inputs.publish-timeout ]]
   interruptible: false
+  retry: 0
+  cache: []
   resource_group: cutwater-publish
   environment:
     name: $[[ inputs.environment ]]
@@ -348,6 +354,62 @@ cutwater-publish:
     when: always
     paths:
       - cutwater-publish.json
+
+# Default branch pipelines: whether the pipeline releases its commit, as a
+# dotenv report for the project's jobs that build, sign or take a release.
+# CUTWATER_RELEASED is `true` in the push pipeline of a commit that
+# `cutwater released` names units for, and `false` in every other pipeline;
+# with it come CUTWATER_RELEASED_VERSION and CUTWATER_RELEASED_TAG when the
+# commit releases exactly one tag. A job of a later stage receives them, one
+# with `needs` only when it needs this job.
+cutwater-released:
+  extends: .cutwater-tool
+  stage: .pre
+  cache: []
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+  script:
+    - |
+      if [ "$CI_PIPELINE_SOURCE" = push ]; then
+        cutwater released --dotenv cutwater-released.env
+      else
+        echo "only a push pipeline releases its commit, and this is a $CI_PIPELINE_SOURCE pipeline"
+        echo CUTWATER_RELEASED=false > cutwater-released.env
+      fi
+      cat cutwater-released.env
+  artifacts:
+    reports:
+      dotenv: cutwater-released.env
+
+# For a project's job that works only for a release, taken with
+# `!reference [.cutwater-release, rules]` and, as the first line of its
+# script, `!reference [.cutwater-release, script]`. GitLab decides which jobs
+# a pipeline has before any of them runs, so no rule can ask the tool: the
+# rule creates the job for a push to the default branch that changes the
+# version manifest, as every release commit's does, and the script ends the
+# job, successfully, when `cutwater-released` says that the commit releases
+# nothing. Off the default branch, as in a merge request that builds the same
+# files, the script does nothing.
+.cutwater-release:
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_PIPELINE_SOURCE == "push"
+      changes:
+        - .cutwater/versions.toml
+  script:
+    - |
+      if [ "${CI_COMMIT_BRANCH:-}" = "$CI_DEFAULT_BRANCH" ]; then
+        case "${CUTWATER_RELEASED:-}" in
+          true) ;;
+          false)
+            echo "this commit releases nothing, so this job has nothing to do"
+            exit 0
+            ;;
+          *)
+            echo "CUTWATER_RELEASED is '${CUTWATER_RELEASED:-}', not true or false: the report of cutwater-released did not reach this job. A job with needs receives it only when they list it: add needs: cutwater-released" >&2
+            exit 1
+            ;;
+        esac
+      fi
 
 # The ID tokens of each way to authenticate; a job asks only for those it uses.
 .cutwater-npm-token:
