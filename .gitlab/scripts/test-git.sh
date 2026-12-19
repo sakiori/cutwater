@@ -11,7 +11,10 @@ sha256=107116489f10b758b51af1c5dbdb9a274917b0fb67dc8eaefcdabc7bc3eb3e6a
 
 cd "$(dirname "$0")/../.."
 prefix="$PWD/target/git-$version"
-if [ ! -x "$prefix/bin/git" ]; then
+# A git already there is used only if it runs: CI's cache may hold one built on
+# another system release, against a C library or zlib this one lacks. No program
+# of the build links any other library, so git answers for them all.
+if [ "$("$prefix/bin/git" --version 2> /dev/null)" != "git version $version" ]; then
   src=$(mktemp -d)
   trap 'rm -rf "$src"' EXIT
   curl --fail --silent --show-error --location --proto '=https' --output "$src/git.tar.xz" \

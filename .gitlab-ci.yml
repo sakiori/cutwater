@@ -212,10 +212,12 @@ test-git:
     - .kache
     - .ecosystem-tools
   cache:
+    # The built git, kept across job images: the script builds it again when
+    # the restored one does not run on the image's system.
     - key:
         files:
           - .gitlab/scripts/test-git.sh
-        prefix: git-$RUST_IMAGE
+        prefix: git
       paths:
         - target/git-*/
     # The test job's downloads.
