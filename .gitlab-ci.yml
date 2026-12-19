@@ -5,12 +5,15 @@
 # - A merge request pipeline checks the change: the flow's checks
 #   (formatting, Clippy, the tests with cargo-nextest, the minimum supported
 #   Rust version, cargo-deny, unused dependencies with cargo-shear, the
-#   crate's package, the pipeline's scripts), the tests that publish to local
-#   npm and Cargo registries, Maven's release builds and deployments, the
-#   CI/CD component's steps with cosign, the tests against the oldest
-#   supported git, and the Linux release builds when the change can affect
-#   them. cutwater-check, of the CI/CD component, checks its changesets. A
-#   pipeline started by hand runs the same checks.
+#   crate's package, the workspace against the flow's Rust standard, the
+#   tool versions in mise.toml, the pipeline's scripts), the tests that
+#   publish to local npm and Cargo registries, Maven's release builds and
+#   deployments, the CI/CD component's steps with cosign, the tests against
+#   the oldest supported git, and the Linux release builds when the change
+#   can affect them. cutwater-check, of the CI/CD component, checks its
+#   changesets. A pipeline started by hand runs the same checks. `mise run`
+#   on a machine runs the Rust checks and the tests with the same commands
+#   (CONTRIBUTING.md).
 # - The release merge request's pipeline builds the four release targets and
 #   runs cutwater-goal, which checks the crate and the npm packages that the
 #   release would publish.
@@ -38,12 +41,13 @@
 # The version of the flow pinned below pins the job image, which it names by
 # tag and digest, so that every job, the release jobs among them, runs the
 # image the version was cut with; the Rust release in it; and every tool the
-# jobs run that its list carries: Node.js and pnpm
-# for the tests, and Rust and cargo-about for the macOS builds, come from its
-# tools component. This file pins only what the flow has no part in: the
-# macOS virtual machine image, the oldest git the tests run with, the JDK,
-# Maven and cargo-http-registry of the tests that run them, and Verdaccio
-# with its dependencies in .gitlab/verdaccio.
+# jobs run that its list carries: Node.js and pnpm for the tests, and Rust
+# and cargo-about for the macOS builds, come from its tools component.
+# mise.toml states the versions of the list's tools that the checks need on a
+# machine, and moves with the flow. The project pins only what the flow has no
+# part in: the macOS virtual machine image and the JDK and Maven of the tests
+# in this file, the oldest git the tests run with and cargo-http-registry in
+# .gitlab/scripts, and Verdaccio with its dependencies in .gitlab/verdaccio.
 #
 # The flow's pipeline component chooses each pipeline's runner: a pipeline
 # that GitLab runs for a protected ref, the default branch's and the release
@@ -65,7 +69,7 @@
 # release build, xtask included, so they compile without it.
 
 include:
-  - component: gitlab.com/sakiori-oss/ci/pipeline@0.5.1
+  - component: gitlab.com/sakiori-oss/ci/pipeline@0.8.0
     inputs:
       skip:
         # Merge request pipelines, the default branch's pushes and schedules,
@@ -77,10 +81,14 @@ include:
           when: never
         - if: $CI_COMMIT_BRANCH && $CI_COMMIT_BRANCH != $CI_DEFAULT_BRANCH && $CI_PIPELINE_SOURCE =~ /^(push|schedule)$/
           when: never
-  - component: gitlab.com/sakiori-oss/ci/rust@0.5.1
-  - component: gitlab.com/sakiori-oss/ci/rust-checks@0.5.1
-  - component: gitlab.com/sakiori-oss/ci/ci-scripts@0.5.1
-  - component: gitlab.com/sakiori-oss/ci/tools@0.5.1
+  - component: gitlab.com/sakiori-oss/ci/rust@0.8.0
+  - component: gitlab.com/sakiori-oss/ci/rust-checks@0.8.0
+    inputs:
+      # The tests run npm, pnpm and cargo, as the tool does for npm and Cargo
+      # units.
+      test-tools: [node, pnpm]
+  - component: gitlab.com/sakiori-oss/ci/ci-scripts@0.8.0
+  - component: gitlab.com/sakiori-oss/ci/tools@0.8.0
   # The CI/CD component from the pipeline's own commit, as GitLab documents
   # for testing a component in its project: it is included exactly as other
   # projects include it, its inputs checked against its spec.
@@ -122,63 +130,33 @@ variables:
   # gitlab-runner and Rosetta.
   MACOS_IMAGE: ghcr.io/cirruslabs/macos-tahoe-base@sha256:4aaa751fa7538902d73c767f27a066fc87e83f183069da4e4b5022863abd4c77
 
-# The jobs that check a change, beside the flow's: in merge request pipelines
-# and pipelines started by hand.
-.check:
-  extends: .cargo-cache
-  needs: []
-  rules:
-    - if: $CI_PIPELINE_SOURCE =~ /^(merge_request_event|web|api)$/
-
-# The tests run npm, pnpm and cargo, as the tool does for npm and Cargo
-# units; the flow's tools component installs Node.js, with npm, and pnpm of
-# its list.
+# Node.js, with npm, and pnpm of the flow's list, for the jobs of this
+# project whose tests run them.
 .ecosystem-tools:
-  variables: &ecosystem-tools
+  variables:
     SAKIORI_CI_TOOLS: node pnpm
   before_script:
     - !reference [.tools, before_script]
     - node --version && npm --version && pnpm --version && cargo --version
-
-# The flow's test job, with the ecosystem tools; its extends stay the flow's.
-test:
-  variables: *ecosystem-tools
-  before_script: !reference [.ecosystem-tools, before_script]
-  script:
-    - git --version
-    - cargo nextest run --workspace --locked
 
 # The scripts are checked whenever the other checks run.
 ci-scripts:
   rules:
     - if: $CI_PIPELINE_SOURCE =~ /^(merge_request_event|web|api)$/
 
-# The tests that publish to real registries on the runner: Verdaccio, pinned
-# with its dependency tree by .gitlab/verdaccio/package-lock.json, and
-# cargo-http-registry, built from its crate with the dependencies that the
-# crate's Cargo.lock pins, as crates.io publishes no binary of it. It is
-# built outside the checkout, whose workspace would otherwise claim the
-# crate. Neither reaches any other registry.
+# The jobs from here to test-component are this project's checks beside the
+# flow's. Each runs the mise task of its name (mise.toml) when the flow's
+# checks run.
+
+# The tests that publish to real registries on the runner, Verdaccio and
+# cargo-http-registry, which the task installs.
 test-registries:
   extends:
-    - .check
+    - .rust-check
     - .kache
     - .ecosystem-tools
-  variables:
-    CARGO_HTTP_REGISTRY_VERSION: 0.1.8
-    CARGO_HTTP_REGISTRY_SHA256: 193f465b09986c2c07ae55bf52131fb51ab2cd89c18ebfca1672cf13e7eb92cd
   script:
-    - |
-      src=$(mktemp -d)
-      curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 --output "$src/crate.tar.gz" \
-        "https://static.crates.io/crates/cargo-http-registry/cargo-http-registry-$CARGO_HTTP_REGISTRY_VERSION.crate"
-      echo "$CARGO_HTTP_REGISTRY_SHA256  $src/crate.tar.gz" | sha256sum --check --strict -
-      tar -xf "$src/crate.tar.gz" -C "$src" --strip-components=1
-      cargo install --locked --quiet --path "$src" --root "$CI_BUILDS_DIR/cargo-http-registry"
-    - npm ci --prefix .gitlab/verdaccio --ignore-scripts --no-audit --no-fund
-    - export CUTWATER_TEST_VERDACCIO="$CI_PROJECT_DIR/.gitlab/verdaccio/node_modules/.bin/verdaccio"
-    - export CUTWATER_TEST_CARGO_HTTP_REGISTRY="$CI_BUILDS_DIR/cargo-http-registry/bin/cargo-http-registry"
-    - cargo nextest run --locked --test registries --run-ignored only
+    - mise run test-registries
 
 # The tests that run Maven on the runner, as the Maven adapter does for
 # Maven units: release builds, deployment to a file repository and the
@@ -188,7 +166,7 @@ test-registries:
 # Central once, into the cached target/tmp/maven-plugins.
 test-maven:
   extends:
-    - .check
+    - .rust-check
     - .kache
   variables:
     JDK_VERSION: 25.0.5+8
@@ -224,21 +202,22 @@ test-maven:
     - export JAVA_HOME="$CI_BUILDS_DIR/jdk" PATH="$CI_BUILDS_DIR/jdk/bin:$PATH"
     - export CUTWATER_TEST_MVN="$CI_BUILDS_DIR/maven/bin/mvn"
     - '"$CUTWATER_TEST_MVN" --version'
-    - cargo nextest run --locked --test maven --run-ignored only
+    - mise run test-maven
 
-# The tests against the oldest git the README supports, built from source.
+# The tests against the oldest git the README supports, which the task builds
+# from source; its script pins the version.
 test-git:
   extends:
-    - .check
+    - .rust-check
     - .kache
     - .ecosystem-tools
-  variables:
-    GIT_VERSION: 2.15.0
-    GIT_SHA256: 107116489f10b758b51af1c5dbdb9a274917b0fb67dc8eaefcdabc7bc3eb3e6a
   cache:
-    - key: git-$GIT_VERSION-$RUST_IMAGE
+    - key:
+        files:
+          - .gitlab/scripts/test-git.sh
+        prefix: git-$RUST_IMAGE
       paths:
-        - .git-build/
+        - target/git-*/
     # The test job's downloads.
     - key:
         files:
@@ -250,32 +229,17 @@ test-git:
         - .cargo/git/db
       policy: pull
   script:
-    - |
-      prefix="$CI_PROJECT_DIR/.git-build/git-$GIT_VERSION"
-      if [ ! -x "$prefix/bin/git" ]; then
-        src=$(mktemp -d)
-        curl --fail --silent --show-error --location --proto '=https' --output "$src/git.tar.xz" \
-          "https://www.kernel.org/pub/software/scm/git/git-$GIT_VERSION.tar.xz"
-        echo "$GIT_SHA256  $src/git.tar.xz" | sha256sum --check --strict -
-        tar -C "$src" -xJf "$src/git.tar.xz"
-        make -C "$src/git-$GIT_VERSION" -j"$(nproc)" prefix="$prefix" \
-          NO_GETTEXT=YesPlease NO_TCLTK=YesPlease NO_PERL=YesPlease NO_PYTHON=YesPlease NO_CURL=YesPlease NO_OPENSSL=YesPlease install > /dev/null
-      fi
-      export PATH="$prefix/bin:$PATH"
-      git --version | grep -Fqx "git version $GIT_VERSION"
-    - cargo nextest run --locked
+    - mise run test-git
 
 # The CI/CD component's steps, run with sh as GitLab's runners run them;
 # these tests run cosign itself, the release the component pins, and
 # shellcheck over the steps, both of the flow's image.
 test-component:
   extends:
-    - .check
+    - .rust-check
     - .kache
   script:
-    - export CUTWATER_TEST_COSIGN="$(command -v cosign)" CUTWATER_TEST_SHELLCHECK="$(command -v shellcheck)"
-    - cosign version && shellcheck --version
-    - cargo nextest run --locked --test component --run-ignored only
+    - mise run test-component
 
 # The executable the CI/CD component's jobs run, built from the pipeline's
 # own commit. Like every job that builds or publishes, it restores no cache,

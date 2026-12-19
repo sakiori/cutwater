@@ -2,23 +2,36 @@
 
 ## Building and testing
 
-cutwater builds with the Rust toolchain that `rust-toolchain.toml` names, which rustup installs; `rust-version` in `Cargo.toml` is the oldest supported. The tests run git 2.15 or newer, a POSIX `sh`, curl, and the ecosystem tools the tool runs: npm and pnpm, with Node.js, and cargo. cargo-nextest runs the tests, and cargo-shear finds dependencies that no crate uses: `cargo install --locked cargo-nextest cargo-shear` installs both. CI runs on the shared CI flow of [sakiori-oss/ci](https://gitlab.com/sakiori-oss/ci), whose version `.gitlab-ci.yml` pins, and takes these tools, Node.js and pnpm from its tool list. nextest does not run doctests, of which there are none; a documentation example needs `cargo test --doc`. The lints in `[workspace.lints]` of `Cargo.toml` apply to every crate: no unsafe code, and no `unwrap` or `expect` outside tests, which `clippy.toml` allows, except in the few places marked `#[expect]` with the reason they cannot fail.
+cutwater builds with the Rust toolchain that `rust-toolchain.toml` names, which rustup installs; `rust-version` in `Cargo.toml` is the oldest supported. The tests run git 2.15 or newer, a POSIX `sh`, curl, and the ecosystem tools the tool runs: npm and pnpm, with Node.js, and cargo.
 
 ```sh
 cargo build --locked
-cargo nextest run --workspace --locked
-cargo fmt --all --check
-cargo clippy --workspace --all-targets --locked -- -D warnings
-cargo shear --locked
+cargo nextest run --workspace --locked   # the tests; add a name to run the ones that match
 ```
 
-Three groups of tests are ignored by default, because they need tools of their own, which their CI jobs take from the flow's image, at the versions of its tool list, or install with the versions and checksums that `.gitlab-ci.yml` and the lockfile under `.gitlab/verdaccio` pin:
+Builds and tests carry no debug information; `CARGO_PROFILE_DEV_DEBUG=true` before a command brings it back for that run. nextest does not run doctests, of which there are none; a documentation example needs `cargo test --doc`.
 
-- `tests/registries.rs` publishes to a local Verdaccio and a local cargo-http-registry, named by `CUTWATER_TEST_VERDACCIO` and `CUTWATER_TEST_CARGO_HTTP_REGISTRY`: `npm ci --prefix .gitlab/verdaccio --ignore-scripts` installs Verdaccio, and `cargo nextest run --locked --test registries --run-ignored only` runs them.
-- `tests/component.rs` runs cosign and shellcheck on the CI/CD component's steps, named by `CUTWATER_TEST_COSIGN` and `CUTWATER_TEST_SHELLCHECK`: `cargo nextest run --locked --test component --run-ignored only` runs them.
-- `tests/maven.rs` runs Maven 3 on a JDK 25, named by `CUTWATER_TEST_MVN`, with settings and local repositories of its own and `file://` and HTTP deploy repositories on the machine; the plugins the tests run come from Maven Central once, into `target/tmp/maven-plugins`, which the tests' settings then make the mirror of Maven Central: `cargo nextest run --locked --test maven --run-ignored only` runs them.
+Every change must pass the checks that CI runs. Each is a task of [mise](https://mise.jdx.dev), which installs the tools they use, [cargo-nextest](https://nexte.st/), Node.js and pnpm among them, at the versions CI runs; have [rustup](https://rustup.rs) on the machine first:
 
-Merge request pipelines also build with the oldest supported Rust and test against the oldest supported git, run `cargo deny check` as `deny.toml` configures it, package the crate, run shellcheck on `.gitlab/scripts/`, and, when a change can affect the build, build the Linux release archives. `.gitlab/scripts/build-release.sh <target>` builds an archive, once `rustup target add <target>` has added the target: a Linux target with cargo-zigbuild and zig, a macOS target on macOS with the Xcode Command Line Tools, each with cargo-about and the toolchain's `rust-src` component for the third-party notices, which `cargo run --locked -p xtask -- notices <dir> <target>` writes. On Linux the flow's image carries zig, cargo-zigbuild and cargo-about; on Apple silicon macOS the flow's tools component installs Rust and cargo-about.
+```sh
+mise trust && mise install
+mise run rust:clippy       # one check; `mise tasks` lists them all
+mise run rust:check        # every Rust check; commit first, as its last step packages the crate
+mise run test-registries   # publishes to a local Verdaccio and a local cargo-http-registry
+mise run test-component    # runs cosign and shellcheck on the CI/CD component's steps
+mise run test-git          # the tests with the oldest supported git
+mise run test-maven        # runs Maven 3 on a JDK 25
+```
+
+The `rust:*` tasks come from the shared CI flow, [sakiori-oss/ci](https://gitlab.com/sakiori-oss/ci), whose version `.gitlab-ci.yml` pins: `.mise/tasks/sakiori-ci-rust.toml` is an exact copy of the flow's file, and the job `rust-standard` fails when it, the nextest settings or the dev profile leave the flow's standard, so do not edit it. The job `sakiori-ci-tool-versions` fails when a version in `mise.toml` is not the flow's, so raising the flow's version takes the three together: the copy, `mise.toml` and `mise.lock`, as the flow's README says under [Versions](https://gitlab.com/sakiori-oss/ci#versions). A check of this project's own is a task and a job of another name, as the four `test-*` ones are:
+
+- `test-registries` and `test-git` build cargo-http-registry and git 2.15 from source into `target/` on first use; their scripts in `.gitlab/scripts/` pin both. npm installs Verdaccio from the lockfile under `.gitlab/verdaccio`.
+- `test-maven` needs a JDK 25 and Maven 3 on the machine: the `mvn` on the `PATH`, or the one `CUTWATER_TEST_MVN` names. Its tests have settings and local repositories of their own and `file://` and HTTP deploy repositories on the machine; the plugins they run come from Maven Central once, into `target/tmp/maven-plugins`, which the tests' settings then make the mirror of Maven Central.
+- The tests of `tests/registries.rs`, `tests/component.rs` and `tests/maven.rs` that need these tools are ignored by default, so `rust:test` leaves them out.
+
+The lints in `[workspace.lints]` of `Cargo.toml` apply to every crate: no unsafe code, and no `unwrap` or `expect` outside tests, which `clippy.toml` allows, except in the few places marked `#[expect]` with the reason they cannot fail.
+
+Beside these checks, merge request pipelines run shellcheck on `.gitlab/scripts/`, and, when a change can affect the build, build the Linux release archives. `.gitlab/scripts/build-release.sh <target>` builds an archive, once `rustup target add <target>` has added the target: a Linux target with cargo-zigbuild and zig, a macOS target on macOS with the Xcode Command Line Tools, each with cargo-about and the toolchain's `rust-src` component for the third-party notices, which `cargo run --locked -p xtask -- notices <dir> <target>` writes. On Linux the flow's image carries zig, cargo-zigbuild and cargo-about; on Apple silicon macOS the flow's tools component installs Rust and cargo-about.
 
 ## Merge requests
 

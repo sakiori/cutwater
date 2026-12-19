@@ -1,0 +1,66 @@
+# The checks of a Rust workspace, as mise tasks: the commands the jobs of
+# templates/rust-checks.yml run, so `mise run rust:check` on a machine runs what the pipeline
+# runs. bin/rust-standard writes this file into a workspace as .mise/tasks/sakiori-ci-rust.toml,
+# where mise finds it without any line in the project's own configuration, and fails the
+# pipeline when the copy, or a task as mise resolves it in the project, differs from this file.
+# The tasks run in the workspace's directory. A project adds tasks of other names; it changes
+# none of these.
+
+["rust:fmt"]
+description = "Check the formatting of every package of the workspace"
+run = "cargo fmt --all --check"
+
+["rust:clippy"]
+description = "Lint every target of the workspace with Clippy, warnings as errors"
+run = "cargo clippy --workspace --all-targets --locked -- -D warnings"
+
+# nextest reads the workspace's own .config/nextest.toml, which holds the settings of
+# standard/rust/nextest.toml.
+["rust:test"]
+description = "Run the tests of the workspace with cargo-nextest"
+run = "cargo nextest run --workspace --locked"
+
+# The toolchain the packages name as rust-version, the minimum supported Rust version, which
+# they must agree on.
+["rust:msrv"]
+description = "Build the workspace with the Rust release its packages name as rust-version"
+run = '''
+set -eu
+version=$(cargo metadata --no-deps --format-version 1 --locked | jq -r '[.packages[].rust_version // empty] | unique | join(" ")')
+case "$version" in
+  "") echo "no package names a rust-version" >&2; exit 1 ;;
+  *" "*) echo "the packages name more than one rust-version: $version" >&2; exit 1 ;;
+esac
+rustup toolchain install "$version" --profile minimal
+cargo "+$version" build --workspace --all-targets --locked
+'''
+
+# Advisories (the RustSec database), licences, bans and sources, as deny.toml sets them.
+# cargo-deny tells a yanked version only from Cargo's cached index entries, which a fresh
+# machine lacks; a dry-run update fetches the current entry of every locked crate without
+# changing Cargo.lock.
+["rust:deny"]
+description = "Check the dependencies' advisories, licences, bans and sources with cargo-deny"
+run = ["cargo update --dry-run", "cargo deny --locked check"]
+
+["rust:shear"]
+description = "Find dependencies that no crate of the workspace uses"
+run = "cargo shear --locked"
+
+["rust:package"]
+description = "Package the crate as cargo publish does and build the packaged crate"
+run = "cargo package --locked"
+
+# One after another, in the order of the jobs, and stops at the first that fails. The last,
+# rust:package, refuses a tree with uncommitted changes, as cargo package does.
+["rust:check"]
+description = "Run every check of the workspace; the last one wants every change committed"
+run = [
+  { task = "rust:fmt" },
+  { task = "rust:clippy" },
+  { task = "rust:test" },
+  { task = "rust:msrv" },
+  { task = "rust:deny" },
+  { task = "rust:shear" },
+  { task = "rust:package" },
+]

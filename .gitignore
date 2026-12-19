@@ -1,7 +1,6 @@
 /target
 /.cargo
 /.tools
-/.git-build
 /.gitlab/verdaccio/node_modules
 /dist
 /npm/*/cutwater

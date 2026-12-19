@@ -77,3 +77,9 @@ unsafe_code = "deny"
 unwrap_used = "deny"
 expect_used = "deny"
 await_holding_lock = "deny"
+
+# No debug information in a build or test, which inherits this profile: the
+# build directory stays smaller. A panic still names its file and line; a
+# backtrace of such a build names functions without them.
+[profile.dev]
+debug = false

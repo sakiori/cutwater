@@ -1,7 +1,8 @@
 //! `publish` against real registries on this machine: Verdaccio for npm and
 //! cargo-http-registry for Cargo, each started for one test, with no access
 //! to any other registry. The tests are ignored by default; CI's
-//! `test-registries` job runs them with the tools that the job and
+//! `test-registries` job, and `mise run test-registries` on a machine, runs
+//! them with the tools that `.gitlab/scripts/test-registries.sh` and
 //! `.gitlab/verdaccio` pin, named by `CUTWATER_TEST_VERDACCIO` and
 //! `CUTWATER_TEST_CARGO_HTTP_REGISTRY`.
 

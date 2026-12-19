@@ -1,0 +1,49 @@
+[settings]
+lockfile = true
+lockfile_platforms = ["linux-x64", "macos-arm64"]
+# The Rust version is in rust-toolchain.toml.
+idiomatic_version_file_enable_tools = ["rust"]
+
+# The tools of the checks, at the versions of the shared CI flow's list at the version
+# .gitlab-ci.yml pins, so a check here is the check the pipeline runs.
+[tools]
+cargo-nextest = "0.9.154"
+cargo-deny = "0.22.3"
+"github:Boshen/cargo-shear" = "1.14.1"
+# rust:msrv reads the workspace's rust-version with it.
+jq = "1.8.2"
+# The tests run npm and pnpm.
+node = "26.15.0"
+pnpm = "12.29.0"
+# test-component runs both over the CI/CD component's steps.
+cosign = "3.1.4"
+shellcheck = "0.11.0"
+
+# The tasks rust:fmt ... rust:package, each a job of the pipeline, and rust:check, which runs
+# them all, are in .mise/tasks/sakiori-ci-rust.toml, a copy of the flow's file that is not edited
+# here. Each task below is the job of its name.
+
+[tasks.test-registries]
+description = "Run the tests that publish to a local Verdaccio and cargo-http-registry, which it installs"
+run = ".gitlab/scripts/test-registries.sh"
+
+[tasks.test-maven]
+description = "Run the tests that run Maven: CUTWATER_TEST_MVN, or the mvn on PATH, on a JDK 25"
+run = '''
+if [ -z "${CUTWATER_TEST_MVN:-}" ]; then
+  CUTWATER_TEST_MVN=$(command -v mvn) || { echo "no mvn on PATH; name one in CUTWATER_TEST_MVN" >&2; exit 1; }
+fi
+export CUTWATER_TEST_MVN
+cargo nextest run --locked --test maven --run-ignored only
+'''
+
+[tasks.test-git]
+description = "Run the tests with the oldest git the README supports, built from source on first use"
+run = ".gitlab/scripts/test-git.sh"
+
+[tasks.test-component]
+description = "Run the tests of the CI/CD component's steps that need cosign and shellcheck"
+run = '''
+export CUTWATER_TEST_COSIGN="$(command -v cosign)" CUTWATER_TEST_SHELLCHECK="$(command -v shellcheck)"
+cargo nextest run --locked --test component --run-ignored only
+'''
