@@ -64,7 +64,7 @@
       "description": "How `publish` publishes.",
       "$ref": "#/$defs/PublishSettings",
       "default": {
-        "registry-timeout": 600
+        "registry-timeout": 1800
       }
     },
     "release-branch": {
@@ -234,10 +234,10 @@
       "type": "object",
       "properties": {
         "registry-timeout": {
-          "description": "How many seconds `publish` waits, after publishing a version, for its\nregistry to list it before it counts the version as published and\ntags it; it fails when the registry still does not list it then.",
+          "description": "How many seconds after its latest successful publication `publish`\nstops waiting for the registries to list the versions a commit\nreleases, so a version published late is waited for as long as the\nfirst; a publication that fails does not prolong the wait. A\nversion that its registry does not list by then gets no tag and\nfails the run. In the last five minutes of the job's timeout, which\nare left to the tags, `publish` neither waits nor publishes.",
           "type": "integer",
           "format": "uint64",
-          "default": 600,
+          "default": 1800,
           "minimum": 1
         }
       },

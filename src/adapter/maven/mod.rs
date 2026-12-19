@@ -183,6 +183,7 @@ impl Adapter for Maven {
                 published: false,
                 highest: None,
                 problem: None,
+                unbuilt: false,
             };
             let state = match &request.work {
                 Some(work) => Workspace::of(work).stage(
@@ -197,19 +198,22 @@ impl Adapter for Maven {
                     // snapshots.
                     let properties =
                         analysis.build_properties(name, &query.version, &released, false)?;
-                    Deployment::resolve(root, &query.unit, &properties, None, None)?.map(
-                        |deployment| Staged {
+                    Deployment::resolve(root, &query.unit, &properties, None, None)?
+                        .map(|deployment| Staged {
                             deployment,
                             files: None,
                             local: None,
                             plugins: None,
                             held: None,
-                        },
-                    )
+                        })
+                        .map_err(Unstaged::unknown)
                 }
             };
             match state {
-                Err(problem) => answer.problem = Some(problem),
+                Err(unstaged) => {
+                    answer.problem = Some(unstaged.message);
+                    answer.unbuilt = unstaged.build;
+                }
                 Ok(staged) => {
                     answer.registry = staged.deployment.describe();
                     match staged.holdings(root, &query.version, &file, false)? {
@@ -282,8 +286,8 @@ impl Adapter for Maven {
                 &request.released,
             )? {
                 Ok(staged) => staged,
-                Err(message) => {
-                    problems.push(problem(message));
+                Err(unstaged) => {
+                    problems.push(problem(unstaged.message));
                     continue;
                 }
             };
@@ -332,7 +336,9 @@ impl Adapter for Maven {
         };
         let staged = match workspace.stage(root, &analysis, unit, version, &request.released)? {
             Ok(staged) => staged,
-            Err(message) => return failed("its Maven deploy repository".to_string(), message),
+            Err(unstaged) => {
+                return failed("its Maven deploy repository".to_string(), unstaged.message);
+            }
         };
         let registry = staged.deployment.describe();
         let holdings = match staged.holdings(root, version, &file, true)? {
@@ -512,11 +518,11 @@ impl Workspace {
         unit: &UnitRef,
         version: &str,
         released: &[VersionWrite],
-    ) -> Result<Result<Staged, String>, AdapterError> {
+    ) -> Result<Result<Staged, Unstaged>, AdapterError> {
         let file = join(&unit.path, POM);
         let properties = match analysis.build_properties(&unit.name, version, released, true) {
             Ok(properties) => properties,
-            Err(err) => return Ok(Err(err.message)),
+            Err(err) => return Ok(Err(Unstaged::unknown(err.message))),
         };
         let error = |err: std::io::Error| {
             AdapterError::new(&file, format!("cannot record the release build: {err}"))
@@ -527,7 +533,7 @@ impl Workspace {
         let deployment =
             match Deployment::resolve(root, unit, &properties, Some(&self.local), Some(&kept))? {
                 Ok(deployment) => deployment,
-                Err(message) => return Ok(Err(message)),
+                Err(message) => return Ok(Err(Unstaged::unknown(message))),
             };
         let marker = self.built.join(format!("{}@{version}", unit.name));
         if !marker.exists() {
@@ -538,7 +544,9 @@ impl Workspace {
                 local: &self.local,
             };
             if let Err(message) = build.run(&["install"])? {
-                return Ok(Err(format!("the release build failed: {message}")));
+                return Ok(Err(Unstaged::build(format!(
+                    "the release build failed: {message}"
+                ))));
             }
             std::fs::write(&marker, "").map_err(error)?;
         }
@@ -546,10 +554,10 @@ impl Workspace {
         for module in &deployment.modules {
             let installed = module.installed(&self.local, version);
             if installed.is_empty() {
-                return Ok(Err(format!(
+                return Ok(Err(Unstaged::build(format!(
                     "the release build installed no file of module `{}:{}` at {version}",
                     module.group_id, module.artifact_id
-                )));
+                ))));
             }
             files.push(installed);
         }
@@ -560,6 +568,31 @@ impl Workspace {
             plugins: Some(self.plugins.clone()),
             held: Some(self.held.clone()),
         }))
+    }
+}
+
+/// Why a unit's release is not staged.
+struct Unstaged {
+    message: String,
+    /// Whether the unit's release build failed or left a module out, which
+    /// only another build mends; otherwise Maven could not tell what the
+    /// unit deploys, or where.
+    build: bool,
+}
+
+impl Unstaged {
+    fn build(message: String) -> Unstaged {
+        Unstaged {
+            message,
+            build: true,
+        }
+    }
+
+    fn unknown(message: String) -> Unstaged {
+        Unstaged {
+            message,
+            build: false,
+        }
     }
 }
 

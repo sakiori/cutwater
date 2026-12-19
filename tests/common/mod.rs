@@ -10,7 +10,7 @@ use std::process::Command;
 
 /// The GitLab CI variables and tokens the tool reads, which the tests set
 /// themselves.
-const CI_VARIABLES: [&str; 14] = [
+const CI_VARIABLES: [&str; 16] = [
     "CI_MERGE_REQUEST_DIFF_BASE_SHA",
     "CI_MERGE_REQUEST_TARGET_BRANCH_SHA",
     "CI_MERGE_REQUEST_SOURCE_BRANCH_SHA",
@@ -24,6 +24,8 @@ const CI_VARIABLES: [&str; 14] = [
     "CI_SERVER_URL",
     "CI_SERVER_TLS_CA_FILE",
     "CI_JOB_TOKEN",
+    "CI_JOB_STARTED_AT",
+    "CI_JOB_TIMEOUT",
     "CUTWATER_GITLAB_TOKEN",
 ];
 
@@ -222,9 +224,10 @@ fn isolated(mut cmd: Command, dir: &Path) -> Command {
 /// `npm view <name> dist-tags --json` and `cargo info <name>[@<version>]`
 /// answer as the real tools do, unless a Cargo query is set to fail, and
 /// `npm publish <archive>` and `cargo publish --package <name>` add the
-/// version they publish, unless the package is set to fail. Every other command goes to the real tool. Each
+/// version they publish, unless the package is set to fail, to accept
+/// versions without listing them yet, or to fail after accepting them. Every other command goes to the real tool. Each
 /// query and publication is logged, and so is every Cargo registry token
-/// each stand-in receives.
+/// and every ID token for crates.io that each stand-in receives.
 pub struct Registry {
     dir: tempfile::TempDir,
 }
@@ -246,7 +249,7 @@ impl Registry {
         let tokens = dir.path().join("tokens").display().to_string();
         let sightings = |tool: &str| {
             format!(
-                "env | sed -n 's/^\\(CARGO_REGISTR[A-Z0-9_]*TOKEN\\)=.*/\\1/p' | \\\n  while read -r name; do echo \"{tool} $1 $name\" >> '{tokens}'; done\n"
+                "env | sed -n -e 's/^\\(CARGO_REGISTR[A-Z0-9_]*TOKEN\\)=.*/\\1/p' -e 's/^\\(CRATES_IO_ID_TOKEN\\)=.*/\\1/p' | \\\n  while read -r name; do echo \"{tool} $1 $name\" >> '{tokens}'; done\n"
             )
         };
         let real = |tool: &str| which::which(tool).unwrap().display().to_string();
@@ -275,8 +278,9 @@ if [ "$1" = publish ]; then
   echo "npm publish $name@$version $*" >> '{log}'
   file="{data}/$(printf '%s' "$name" | tr / %)"
   if [ -f "$file.fail" ]; then cat "$file.fail" >&2; exit 1; fi
-  echo "$version" >> "$file"
+  if [ -f "$file.unlisted" ]; then echo "$version" >> "$file.unlisted"; else echo "$version" >> "$file"; fi
   if [ -f "$file.then" ]; then sh "$file.then"; fi
+  if [ -f "$file.accepted" ]; then cat "$file.accepted" >&2; exit 1; fi
   exit 0
 fi
 exec '{}' "$@"
@@ -291,6 +295,7 @@ exec '{}' "$@"
   spec=$2; name=${{spec%%@*}}; version=
   case "$spec" in *@*) version=${{spec#*@}};; esac
   file="{data}/$name"
+  if [ -f "$file.asked" ]; then sh "$file.asked"; fi
   if [ -f "$file.unanswered" ]; then cat "$file.unanswered" >&2; exit 101; fi
   missing() {{ echo "error: could not find \`$spec\` in registry \`https://github.com/rust-lang/crates.io-index\`" >&2; exit 101; }}
   [ -f "$file" ] || missing
@@ -309,12 +314,16 @@ if [ "$1" = publish ]; then
   echo "cargo publish $name@$version $*" >> '{log}'
   file="{data}/$name"
   if [ -f "$file.fail" ]; then cat "$file.fail" >&2; exit 101; fi
-  echo "$version" >> "$file"; exit 0
+  printf '%s' "$CARGO_REGISTRY_TOKEN" > '{crates_io_token}'
+  if [ -f "$file.unlisted" ]; then echo "$version" >> "$file.unlisted"; else echo "$version" >> "$file"; fi
+  if [ -f "$file.accepted" ]; then cat "$file.accepted" >&2; exit 101; fi
+  exit 0
 fi
 exec '{cargo}' "$@"
 "#,
             cargo = real("cargo"),
-            cargo_tokens = sightings("cargo")
+            cargo_tokens = sightings("cargo"),
+            crates_io_token = dir.path().join("crates-io-token").display()
         );
         for (tool, script) in [("npm", npm), ("cargo", cargo)] {
             let path = bin.join(tool);
@@ -336,6 +345,29 @@ exec '{cargo}' "$@"
         std::fs::write(path, format!("{message}\n")).unwrap();
     }
 
+    /// Makes publishing `name` fail with `message` after the registry
+    /// accepted the version.
+    pub fn fail_after_accepting(&self, name: &str, message: &str) {
+        let mut path = self.file(name).into_os_string();
+        path.push(".accepted");
+        std::fs::write(path, format!("{message}\n")).unwrap();
+    }
+
+    /// Makes `cargo info` of the crate `name` fail with the standard error
+    /// `stderr` once a version of it is published that [`Self::unlisted`]
+    /// holds back.
+    pub fn unanswered_after_publishing(&self, name: &str, stderr: &str) {
+        let file = self.file(name).display().to_string();
+        std::fs::write(format!("{file}.problem"), stderr).unwrap();
+        std::fs::write(
+            format!("{file}.asked"),
+            format!(
+                "[ -s '{file}.unlisted' ] && cp '{file}.problem' '{file}.unanswered'\nexit 0\n"
+            ),
+        )
+        .unwrap();
+    }
+
     /// Makes `cargo info` of `name` fail with the standard error `stderr`.
     pub fn unanswered(&self, name: &str, stderr: &str) {
         let mut path = self.file(name).into_os_string();
@@ -347,6 +379,53 @@ exec '{cargo}' "$@"
         let mut path = self.file(name).into_os_string();
         path.push(".fail");
         std::fs::remove_file(path).unwrap();
+    }
+
+    /// Makes the registry accept the versions of `name` that are published
+    /// from now on without listing them, until [`Self::list`].
+    pub fn unlisted(&self, name: &str) {
+        let mut path = self.file(name).into_os_string();
+        path.push(".unlisted");
+        std::fs::write(path, "").unwrap();
+    }
+
+    /// The shell command that lists the versions of `name` that
+    /// [`Self::unlisted`] held back.
+    pub fn listing(&self, name: &str) -> String {
+        let file = self.file(name).display().to_string();
+        format!("cat '{file}.unlisted' >> '{file}' && rm '{file}.unlisted'")
+    }
+
+    /// Lists the versions of `name` that [`Self::unlisted`] held back.
+    pub fn list(&self, name: &str) {
+        self.run_shell(&self.listing(name));
+    }
+
+    /// Lists the versions of the crate `name` that [`Self::unlisted`] holds
+    /// back when `cargo info` asks about the crate for the `question`th
+    /// time since their publication.
+    pub fn listed_at_question(&self, name: &str, question: usize) {
+        let file = self.file(name).display().to_string();
+        let listing = self.listing(name);
+        std::fs::write(
+            format!("{file}.asked"),
+            format!(
+                "[ -s '{file}.unlisted' ] || exit 0\n\
+                 echo asked >> '{file}.questions'\n\
+                 if [ \"$(wc -l < '{file}.questions')\" -ge {question} ]; then {listing}; fi\n"
+            ),
+        )
+        .unwrap();
+    }
+
+    fn run_shell(&self, command: &str) {
+        let status = Command::new("sh").args(["-c", command]).status().unwrap();
+        assert!(status.success(), "{command}");
+    }
+
+    /// The Cargo registry token the last `cargo publish` received.
+    pub fn crates_io_token(&self) -> String {
+        std::fs::read_to_string(self.dir.path().join("crates-io-token")).unwrap_or_default()
     }
 
     /// Runs the shell command `command` after `npm publish` published
@@ -382,8 +461,9 @@ exec '{cargo}' "$@"
         std::env::join_paths(paths).unwrap()
     }
 
-    /// The Cargo registry tokens the stand-ins received, one line per
-    /// token and invocation: the tool, its first argument and the variable.
+    /// The Cargo registry tokens and ID tokens for crates.io the stand-ins
+    /// received, one line per token and invocation: the tool, its first
+    /// argument and the variable.
     pub fn token_sightings(&self) -> String {
         std::fs::read_to_string(self.dir.path().join("tokens")).unwrap_or_default()
     }

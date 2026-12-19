@@ -95,7 +95,9 @@ pub fn run(root: &Path, checks: &[&CheckSettings], input: &Input) -> Result<bool
             .with_context(|| format!("repository check `{name}` names no command"))?;
         crate::outln!("Repository check `{name}`:")?;
         std::io::stdout().flush()?;
-        let mut child = crate::adapter::without_cargo_tokens(&mut Command::new(program))
+        let mut command = Command::new(program);
+        crate::adapter::without_cargo_tokens(&mut command);
+        let mut child = crate::adapter::without_id_token(&mut command)
             .args(args)
             .current_dir(root)
             .stdin(Stdio::piped())

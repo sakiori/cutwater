@@ -23,8 +23,13 @@ fn package_json(name: &str, version: &str, dependencies: &str) -> String {
 /// as `core` 2.0.0 and `api` 1.4.3. Returns the repository and the two
 /// release commits.
 fn workspace() -> (Repo, String, String) {
+    workspace_with(CONFIG)
+}
+
+/// [`workspace`] with `config` as the configuration.
+fn workspace_with(config: &str) -> (Repo, String, String) {
     let repo = Repo::with(
-        CONFIG,
+        config,
         &[
             (
                 "package.json",
@@ -72,7 +77,12 @@ fn workspace() -> (Repo, String, String) {
 /// `publish` in the repository, against the mock and the registries, with
 /// the bot token, in a pipeline of `main`.
 fn publish(repo: &Repo, gitlab: &GitLab, registry: &Registry) -> assert_cmd::Command {
-    let mut command = repo.cutwater();
+    assert_cmd::Command::from_std(publish_process(repo, gitlab, registry))
+}
+
+/// [`publish`] as a process to spawn.
+fn publish_process(repo: &Repo, gitlab: &GitLab, registry: &Registry) -> std::process::Command {
+    let mut command = repo.cutwater_process(repo.path());
     command
         .arg("publish")
         .env("PATH", registry.path())
@@ -1123,6 +1133,14 @@ fn dependent_waits_for_a_missing_earlier_release() {
                 "`api` is not published, because `core` 2.0.0, which it depends on, is missing \
                  from its registry; retry this job once the pipeline of its release commit \
                  {first_release} published it"
+            )))
+            // Running this job again alone does not complete the release.
+            .stderr(contains(format!(
+                "the release of this commit is incomplete, and `api-v1.4.4` got no tag and no \
+                 release: `api` 1.4.4 was not published, as it waits for the earlier release \
+                 `core` 2.0.0, which only the pipeline of its release commit {first_release} \
+                 publishes; once the pipelines of those release commits published the earlier \
+                 releases, run the job again"
             )));
         for mock in writes {
             mock.assert();
@@ -1286,4 +1304,1297 @@ fn missing_maven_is_named_before_anything_is_published() {
     for mock in writes {
         mock.assert();
     }
+}
+
+/// The registry timeout the tests of the wait run with.
+const SHORT_WAIT: &str = "[npm]\ndiscover = true\n\n[publish]\nregistry-timeout = 1\n";
+
+/// A registry that lists a version only after a later unit is published
+/// holds up nothing: every unit is published first, and one wait for all of
+/// them follows.
+#[test]
+fn every_unit_is_published_before_the_one_wait_for_the_registries() {
+    let (repo, _, _) = workspace_with(SHORT_WAIT);
+    let registry = Registry::new(&[("core", &["1.0.0"]), ("api", &["1.4.2"])]);
+    registry.unlisted("core");
+    registry.after_publishing("api", &registry.listing("core"));
+    let mut gitlab = GitLab::new();
+    gitlab.no_tag("core-v2.0.0");
+    gitlab.no_tag("api-v1.4.3");
+    let (create, _) = gitlab.releases();
+
+    publish(&repo, &gitlab, &registry).assert().success();
+    create.expect(2).assert();
+    let queries = registry.queries();
+    let position = |line: &str| {
+        queries
+            .lines()
+            .position(|query| query == line)
+            .unwrap_or_else(|| panic!("no `{line}` in:\n{queries}"))
+    };
+    let core = position("npm publish core@2.0.0 --tag latest");
+    let api = position("npm publish api@1.4.3 --tag latest");
+    assert!(core < api, "{queries}");
+    // Nothing asks whether `core` is listed between the two publications.
+    let between: Vec<&str> = queries
+        .lines()
+        .skip(core + 1)
+        .take(api - core - 1)
+        .collect();
+    assert!(
+        !between.contains(&"npm view core versions --json"),
+        "{queries}"
+    );
+    // Afterwards one question about each settles the wait.
+    let after: Vec<&str> = queries.lines().skip(api + 1).collect();
+    assert_eq!(
+        after,
+        [
+            "npm view core versions --json",
+            "npm view api versions --json"
+        ]
+    );
+}
+
+/// Every unit is published before the wait, so a run that gives up waiting
+/// for a unit has published the units that depend on it too. Each unit is
+/// tagged on its own listing: the run tags the dependent, which its
+/// registry lists, leaves the unit that is not listed without a tag, and
+/// fails. The next run, once the registry lists the version, publishes
+/// nothing again and creates the tag that is missing.
+#[test]
+fn run_that_gave_up_waiting_is_completed_by_the_next() {
+    let (repo, _, release) = workspace_with(SHORT_WAIT);
+    let registry = Registry::new(&[("core", &["1.0.0"]), ("api", &["1.4.2"])]);
+    registry.unlisted("core");
+    let mut gitlab = GitLab::new();
+    gitlab.no_tag("core-v2.0.0");
+    gitlab.no_tag("api-v1.4.3");
+    let (create, releases) = gitlab.releases();
+
+    let assert = publish(&repo, &gitlab, &registry)
+        .arg("--json")
+        .assert()
+        .code(2)
+        .stderr(contains(
+            "the npm registry the environment configures does not list `core` 2.0.0 1 seconds \
+             after this run's last successful publication; run the job again once the registry \
+             lists it, or raise `publish.registry-timeout`",
+        ))
+        .stderr(contains(
+            "the release of this commit is incomplete, and `core-v2.0.0` got no tag and no \
+             release: the npm registry the environment configures does not list `core` 2.0.0; \
+             run the job again, which publishes only what is still missing and creates these \
+             tags and releases",
+        ));
+    // `api` is listed, so it is released, although `core`, which it
+    // depends on, is not.
+    create.expect(1).assert();
+    assert_eq!(releases.json()[0]["tag_name"], json!("api-v1.4.3"));
+    let first = record(&assert.get_output().stdout);
+    assert_eq!(
+        states(&first),
+        [pair("core", "failed"), pair("api", "published")]
+    );
+    let tags: Vec<(&str, &str)> = first["tags"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tag| (tag["tag"].as_str().unwrap(), tag["state"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        tags,
+        [("core-v2.0.0", "incomplete"), ("api-v1.4.3", "created")]
+    );
+    let published = registry.queries().matches("npm publish").count();
+    assert_eq!(published, 2);
+    assert_eq!(registry.versions("api"), ["1.4.2", "1.4.3"]);
+
+    registry.list("core");
+    let mut gitlab = GitLab::new();
+    gitlab.no_tag("core-v2.0.0");
+    gitlab.tag("api-v1.4.3", &release, true);
+    let (create, releases) = gitlab.releases();
+    let assert = publish(&repo, &gitlab, &registry)
+        .arg("--json")
+        .assert()
+        .success();
+    create.expect(1).assert();
+    assert_eq!(releases.json()[0]["tag_name"], json!("core-v2.0.0"));
+    assert_eq!(
+        states(&record(&assert.get_output().stdout)),
+        [pair("core", "present"), pair("api", "present")]
+    );
+    assert_eq!(registry.queries().matches("npm publish").count(), published);
+    assert_eq!(registry.versions("core"), ["1.0.0", "2.0.0"]);
+}
+
+/// A unit that an earlier run published, and that its registry lists, but
+/// that has no tag, as after a run that ended between the two, is tagged by
+/// a run that publishes nothing: the tag follows from the registry's
+/// answer, not from a publication of the run.
+#[test]
+fn published_unit_without_a_tag_is_tagged_by_a_run_that_publishes_nothing() {
+    let (repo, _, release) = workspace();
+    let registry = Registry::new(&[("core", &["1.0.0", "2.0.0"]), ("api", &["1.4.2", "1.4.3"])]);
+    let mut gitlab = GitLab::new();
+    gitlab.tag("core-v2.0.0", &release, true);
+    gitlab.no_tag("api-v1.4.3");
+    let (create, releases) = gitlab.releases();
+
+    let assert = publish(&repo, &gitlab, &registry)
+        .arg("--json")
+        .assert()
+        .success()
+        .stderr(contains("`api` 1.4.3 is in"))
+        .stderr(contains("Published").not());
+    create.expect(1).assert();
+    assert_eq!(releases.json()[0]["tag_name"], json!("api-v1.4.3"));
+    assert_eq!(releases.json()[0]["ref"], json!(release));
+    assert!(!registry.queries().contains("npm publish"));
+    let record = record(&assert.get_output().stdout);
+    assert_eq!(
+        states(&record),
+        [pair("core", "present"), pair("api", "present")]
+    );
+    let tags: Vec<(&str, &str)> = record["tags"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tag| (tag["tag"].as_str().unwrap(), tag["state"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        tags,
+        [("core-v2.0.0", "present"), ("api-v1.4.3", "created")]
+    );
+}
+
+/// The job's start as GitLab writes it `ahead` seconds ago, in UTC or with
+/// the offset of an instance one hour ahead of it.
+fn job_started(ago: u64, offset: bool) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let (zone, format) = if offset {
+        ("Etc/GMT-1", "+%Y-%m-%dT%H:%M:%S+01:00")
+    } else {
+        ("UTC", "+%Y-%m-%dT%H:%M:%SZ")
+    };
+    let seconds = (now - ago).to_string();
+    // BSD date takes the seconds with `-r`, GNU date with `-d @`.
+    for arguments in [vec!["-r", &seconds], vec!["-d", &format!("@{seconds}")]] {
+        let date = std::process::Command::new("date")
+            .args(&arguments)
+            .arg(format)
+            .env("TZ", zone)
+            .output()
+            .unwrap();
+        if date.status.success() {
+            return String::from_utf8(date.stdout).unwrap().trim().to_string();
+        }
+    }
+    panic!("no date that formats a time given in seconds");
+}
+
+/// The wait for the registries ends five minutes before the job's timeout,
+/// whatever `publish.registry-timeout` allows, also on an instance that
+/// writes the job's start with its time zone's offset.
+#[test]
+fn wait_for_the_registries_ends_before_the_job_s_timeout() {
+    for offset in [false, true] {
+        let (repo, _, _) =
+            workspace_with("[npm]\ndiscover = true\n\n[publish]\nregistry-timeout = 600\n");
+        let registry = Registry::new(&[("core", &["1.0.0"]), ("api", &["1.4.2"])]);
+        registry.unlisted("core");
+        let mut gitlab = GitLab::new();
+        gitlab.no_tag("core-v2.0.0");
+        gitlab.no_tag("api-v1.4.3");
+        gitlab.releases();
+
+        // Of the job's timeout, five minutes and five seconds are left.
+        publish(&repo, &gitlab, &registry)
+            .env("CI_JOB_STARTED_AT", job_started(3295, offset))
+            .env("CI_JOB_TIMEOUT", "3600")
+            .timeout(std::time::Duration::from_secs(120))
+            .assert()
+            .code(2)
+            .stdout(contains("Published `core` 2.0.0"))
+            .stderr(contains(
+                "does not list `core` 2.0.0 five minutes before the job's timeout, where the \
+                 wait ends to leave time for the tags; run the job again once the registry \
+                 lists it, or raise the job's timeout, the component's input `publish-timeout`",
+            ));
+    }
+}
+
+/// No publication begins in the last five minutes of the job's timeout,
+/// which are left to the tags: the unit is left to the next run.
+#[test]
+fn nothing_is_published_in_the_job_s_last_five_minutes() {
+    let (repo, _, _) = workspace();
+    let registry = Registry::new(&[("core", &["1.0.0"]), ("api", &["1.4.2"])]);
+    let mut gitlab = GitLab::new();
+    gitlab.no_tag("core-v2.0.0");
+    gitlab.no_tag("api-v1.4.3");
+    let writes = gitlab.no_writes();
+
+    publish(&repo, &gitlab, &registry)
+        .env("CI_JOB_STARTED_AT", job_started(0, true))
+        .env("CI_JOB_TIMEOUT", "240")
+        .assert()
+        .code(2)
+        .stderr(contains(
+            "`core` 2.0.0 is not published, because the job's timeout is less than five \
+             minutes away, which are left to the tags; run the job again, or raise the job's \
+             timeout, the component's input `publish-timeout`",
+        ))
+        .stderr(contains(
+            "`api` is not published, because `core`, which it depends on, is not published",
+        ));
+    for mock in writes {
+        mock.assert();
+    }
+    assert!(!registry.queries().contains("npm publish"));
+}
+
+/// The tests run in a job, whose start and timeout are not those of the
+/// runs they start.
+#[test]
+fn runs_of_the_tests_do_not_inherit_their_job_s_timeout() {
+    let repo = Repo::new();
+    let command = repo.cutwater_process(repo.path());
+    for variable in ["CI_JOB_STARTED_AT", "CI_JOB_TIMEOUT"] {
+        assert!(
+            command
+                .get_envs()
+                .any(|(name, value)| name == variable && value.is_none()),
+            "{variable} reaches the tool"
+        );
+    }
+}
+
+/// A package manager, and with it a package's lifecycle scripts, never
+/// receives the job's ID token for crates.io, which only `publish` itself
+/// exchanges.
+#[test]
+fn npm_never_receives_the_id_token_for_crates_io() {
+    let (repo, _, _) = workspace();
+    let registry = Registry::new(&[("core", &["1.0.0"]), ("api", &["1.4.2"])]);
+    let mut gitlab = GitLab::new();
+    gitlab.no_tag("core-v2.0.0");
+    gitlab.no_tag("api-v1.4.3");
+    gitlab.releases();
+
+    publish(&repo, &gitlab, &registry)
+        .env("CRATES_IO_ID_TOKEN", ID_TOKEN)
+        .assert()
+        .success();
+    assert_eq!(registry.queries().matches("npm publish").count(), 2);
+    assert_eq!(registry.token_sightings(), "");
+}
+
+/// npm answers an expired ID token only with its lack of authentication;
+/// the failure names the expiry first.
+#[test]
+fn expired_id_token_is_named_when_npm_refuses() {
+    let (repo, _, _) = workspace();
+    let registry = Registry::new(&[("core", &["1.0.0"]), ("api", &["1.4.2"])]);
+    registry.fail("core", "npm error code ENEEDAUTH");
+    let mut gitlab = GitLab::new();
+    gitlab.no_tag("core-v2.0.0");
+    gitlab.no_tag("api-v1.4.3");
+    publish(&repo, &gitlab, &registry)
+        .env("NPM_ID_TOKEN", EXPIRED_ID_TOKEN)
+        .assert()
+        .code(2)
+        .stderr(contains(
+            "cannot publish `core` 2.0.0 to the npm registry the environment configures: the \
+             job's ID token NPM_ID_TOKEN expired ",
+        ))
+        .stderr(contains("5 minutes when the job sets none"))
+        .stderr(contains("`npm publish` failed: npm error code ENEEDAUTH"));
+
+    publish(&repo, &gitlab, &registry)
+        .env("NPM_ID_TOKEN", ID_TOKEN)
+        .assert()
+        .code(2)
+        .stderr(contains("ID token").not());
+}
+
+/// GitLab ID tokens as crates.io and npm receive them: the first expires in
+/// 2286, the second expired in 1970.
+const ID_TOKEN: &str = "eyJhbGciOiJSUzI1NiJ9.eyJleHAiOjk5OTk5OTk5OTl9.c2lnbmF0dXJl";
+const EXPIRED_ID_TOKEN: &str = "eyJhbGciOiJSUzI1NiJ9.eyJleHAiOjF9.c2lnbmF0dXJl";
+const CRATES_IO_TOKEN: &str = "cioAbCdEf0123456789";
+const TOKENS: &str = "/api/v1/trusted_publishing/tokens";
+
+/// A Cargo workspace whose commit at HEAD releases `lib` 0.2.0 and `tool`
+/// 0.2.0, which depends on `lib`.
+fn crates() -> Repo {
+    crates_with("")
+}
+
+/// [`crates`] with the lines `package` in each crate's `[package]`.
+fn crates_with(package: &str) -> Repo {
+    crate_workspace(package, &[("lib", &[]), ("tool", &["lib"])])
+}
+
+/// [`crates`] with a third crate, `zed`, which depends on neither and is
+/// published last.
+fn three_crates() -> Repo {
+    crate_workspace("", &[("lib", &[]), ("tool", &["lib"]), ("zed", &[])])
+}
+
+/// A Cargo workspace whose commit at HEAD releases the crates named, each
+/// at 0.2.0, with the lines `package` in its `[package]` and a dependency
+/// on each of the crates named with it.
+fn crate_workspace(package: &str, crates: &[(&str, &[&str])]) -> Repo {
+    let manifest = |name: &str, dependencies: &str| {
+        format!(
+            "[package]\nname = \"{name}\"\nversion = \"0.2.0\"\nedition = \"2021\"\n{package}\n\
+             [dependencies]\n{dependencies}"
+        )
+    };
+    let mut files = Vec::new();
+    let mut versions = "[units]\n".to_string();
+    for (name, depends) in crates {
+        let dependencies: String = depends
+            .iter()
+            .map(|on| format!("{on} = {{ path = \"../{on}\", version = \"0.2.0\" }}\n"))
+            .collect();
+        files.push((format!("{name}/Cargo.toml"), manifest(name, &dependencies)));
+        files.push((format!("{name}/src/lib.rs"), String::new()));
+        files.push((
+            format!("{name}/CHANGELOG.md"),
+            format!("# {name}\n\n## 0.2.0\n\n### Minor Changes\n\n- Add.\n"),
+        ));
+        versions.push_str(&format!("{name} = \"0.2.0\"\n"));
+    }
+    let members: Vec<String> = crates
+        .iter()
+        .map(|(name, _)| format!("\"{name}\""))
+        .collect();
+    files.push((
+        "Cargo.toml".to_string(),
+        format!(
+            "[workspace]\nmembers = [{}]\nresolver = \"2\"\n",
+            members.join(", ")
+        ),
+    ));
+    files.push((".cutwater/versions.toml".to_string(), versions));
+    let files: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(path, content)| (path.as_str(), content.as_str()))
+        .collect();
+    let repo = Repo::with(
+        "[cargo]\ndiscover = true\n\n[publish]\nregistry-timeout = 1\n",
+        &files,
+    );
+    repo.run("cargo", &["generate-lockfile", "--offline"]);
+    repo.git(&["add", "Cargo.lock"]);
+    repo.git(&["commit", "--quiet", "--amend", "--no-edit"]);
+    repo
+}
+
+/// A stand-in for crates.io's endpoint of trusted publishing tokens.
+struct CratesIo {
+    server: mockito::ServerGuard,
+}
+
+impl CratesIo {
+    fn new() -> CratesIo {
+        CratesIo {
+            server: mockito::Server::new(),
+        }
+    }
+
+    /// The exchange of `ID_TOKEN`, answered with `status` and `body`.
+    fn exchange(&mut self, status: usize, body: &str) -> mockito::Mock {
+        self.server
+            .mock("POST", TOKENS)
+            .match_header("content-type", "application/json")
+            .match_header(
+                "user-agent",
+                mockito::Matcher::Regex("^cutwater/".to_string()),
+            )
+            .match_body(mockito::Matcher::Json(json!({ "jwt": ID_TOKEN })))
+            .with_status(status)
+            .with_body(body)
+            .create()
+    }
+
+    fn exchanged(&mut self) -> mockito::Mock {
+        self.exchange(200, &format!(r#"{{"token":"{CRATES_IO_TOKEN}"}}"#))
+    }
+
+    /// The revocation of `CRATES_IO_TOKEN`, answered with `status`.
+    fn revocation(&mut self, status: usize) -> mockito::Mock {
+        self.server
+            .mock("DELETE", TOKENS)
+            .match_header(
+                "authorization",
+                format!("Bearer {CRATES_IO_TOKEN}").as_str(),
+            )
+            .with_status(status)
+            .create()
+    }
+
+    fn url(&self) -> String {
+        format!("{}{TOKENS}", self.server.url())
+    }
+}
+
+/// `publish` as a job with an ID token for crates.io runs it.
+fn publish_trusted(
+    repo: &Repo,
+    gitlab: &GitLab,
+    registry: &Registry,
+    crates_io: &CratesIo,
+) -> assert_cmd::Command {
+    assert_cmd::Command::from_std(publish_trusted_process(repo, gitlab, registry, crates_io))
+}
+
+/// [`publish_trusted`] as a process to spawn.
+fn publish_trusted_process(
+    repo: &Repo,
+    gitlab: &GitLab,
+    registry: &Registry,
+    crates_io: &CratesIo,
+) -> std::process::Command {
+    let mut command = publish_process(repo, gitlab, registry);
+    command
+        .env("CRATES_IO_ID_TOKEN", ID_TOKEN)
+        .env("CUTWATER_CRATES_IO_TOKENS", crates_io.url())
+        .env_remove("CARGO_REGISTRY_TOKEN");
+    command
+}
+
+fn no_crate_tags(gitlab: &mut GitLab) {
+    gitlab.no_tag("lib-v0.2.0");
+    gitlab.no_tag("tool-v0.2.0");
+}
+
+/// crates.io exchanges an ID token once, so one exchange serves every crate
+/// of the run, and its token is revoked when the run ends.
+#[test]
+fn crates_io_token_is_exchanged_once_for_the_crates_and_revoked() {
+    let repo = crates();
+    let registry = Registry::new(&[("lib", &["0.1.0"]), ("tool", &["0.1.0"])]);
+    let mut crates_io = CratesIo::new();
+    let exchanged = crates_io.exchanged();
+    let revoked = crates_io.revocation(204);
+    let mut gitlab = GitLab::new();
+    no_crate_tags(&mut gitlab);
+    let (create, _) = gitlab.releases();
+
+    let assert = publish_trusted(&repo, &gitlab, &registry, &crates_io)
+        .assert()
+        .success()
+        .stderr(contains(
+            "Exchanged the job's ID token for a crates.io token.",
+        ))
+        .stderr(contains("Revoked the crates.io token."));
+    exchanged.expect(1).assert();
+    revoked.expect(1).assert();
+    create.expect(2).assert();
+    assert_eq!(registry.crates_io_token(), CRATES_IO_TOKEN);
+    // Only the two publications receive the token, in dependency order,
+    // and no cargo receives the ID token.
+    assert_eq!(
+        registry.token_sightings(),
+        "cargo publish CARGO_REGISTRY_TOKEN\ncargo publish CARGO_REGISTRY_TOKEN\n"
+    );
+    let queries = registry.queries();
+    let publications: Vec<&str> = queries
+        .lines()
+        .filter(|line| line.starts_with("cargo publish"))
+        .collect();
+    assert_eq!(
+        publications,
+        [
+            "cargo publish lib@0.2.0 --locked --package lib",
+            "cargo publish tool@0.2.0 --locked --package tool"
+        ]
+    );
+    let output = assert.get_output();
+    for text in [&output.stdout, &output.stderr] {
+        let text = String::from_utf8_lossy(text);
+        assert!(
+            !text.contains(CRATES_IO_TOKEN) && !text.contains(ID_TOKEN),
+            "{text}"
+        );
+    }
+}
+
+/// A run that publishes no crate exchanges nothing, so a crates.io outage
+/// cannot fail it; nor does one that has a registry token, as a crate's
+/// first publication needs.
+#[test]
+fn crates_io_token_is_exchanged_only_for_a_publication_without_a_registry_token() {
+    let repo = crates();
+    let mut crates_io = CratesIo::new();
+    let exchanged = crates_io.exchanged().expect(0);
+    let mut gitlab = GitLab::new();
+    no_crate_tags(&mut gitlab);
+    let (create, _) = gitlab.releases();
+
+    let registry = Registry::new(&[("lib", &["0.2.0"]), ("tool", &["0.2.0"])]);
+    publish_trusted(&repo, &gitlab, &registry, &crates_io)
+        .assert()
+        .success();
+
+    let registry = Registry::new(&[("lib", &["0.1.0"]), ("tool", &["0.1.0"])]);
+    publish_trusted(&repo, &gitlab, &registry, &crates_io)
+        .env("CARGO_REGISTRY_TOKEN", "cio-first-publication")
+        .assert()
+        .success()
+        // Once, though two crates are published.
+        .stderr(contains("warning: CARGO_REGISTRY_TOKEN is set").count(1));
+    assert_eq!(registry.queries().matches("cargo publish").count(), 2);
+    assert_eq!(registry.crates_io_token(), "cio-first-publication");
+    exchanged.assert();
+    create.expect(4).assert();
+}
+
+/// A refused exchange runs no `cargo publish`; an expired ID token is named
+/// as its reason.
+#[test]
+fn refused_crates_io_exchange_publishes_no_crate() {
+    let repo = crates();
+    let registry = Registry::new(&[("lib", &["0.1.0"]), ("tool", &["0.1.0"])]);
+    let mut crates_io = CratesIo::new();
+    crates_io
+        .server
+        .mock("POST", TOKENS)
+        .with_status(400)
+        .with_body(r#"{"errors":[{"detail":"No matching Trusted Publishing config found"}]}"#)
+        .create();
+    let revoked = crates_io.revocation(204).expect(0);
+    let mut gitlab = GitLab::new();
+    no_crate_tags(&mut gitlab);
+    let writes = gitlab.no_writes();
+
+    publish_trusted(&repo, &gitlab, &registry, &crates_io)
+        .env("CRATES_IO_ID_TOKEN", EXPIRED_ID_TOKEN)
+        .assert()
+        .code(2)
+        .stderr(contains(
+            "cannot publish `lib` 0.2.0 to the default Cargo registry: the job's ID token \
+             CRATES_IO_ID_TOKEN expired ",
+        ))
+        .stderr(contains(
+            "crates.io did not exchange the job's ID token (HTTP 400): {\"errors\":[{\"detail\":\"No matching",
+        ))
+        .stderr(contains(
+            "`tool` is not published, because `lib`, which it depends on, is not published",
+        ));
+    revoked.assert();
+    for mock in writes {
+        mock.assert();
+    }
+    assert!(!registry.queries().contains("cargo publish"));
+}
+
+/// The token is revoked after a failed publication too, and a failed
+/// revocation only warns.
+#[test]
+fn crates_io_token_is_revoked_after_a_failed_publication() {
+    let repo = crates();
+    let registry = Registry::new(&[("lib", &["0.1.0"]), ("tool", &["0.1.0"])]);
+    registry.fail("lib", "error: failed to publish to registry");
+    let mut crates_io = CratesIo::new();
+    crates_io.exchanged();
+    let revoked = crates_io.revocation(500);
+    let mut gitlab = GitLab::new();
+    no_crate_tags(&mut gitlab);
+
+    publish_trusted(&repo, &gitlab, &registry, &crates_io)
+        .assert()
+        .code(2)
+        .stderr(contains("cannot publish `lib` 0.2.0"))
+        .stderr(contains(
+            "warning: crates.io did not revoke the token it exchanged for the job's ID token \
+             (HTTP 500); the token expires 30 minutes after the exchange",
+        ));
+    revoked.expect(1).assert();
+}
+
+/// cargo resolves a crate's dependencies from the registry, so a crate
+/// waits until the registry lists the crates it depends on.
+#[test]
+fn crate_waits_for_the_registry_to_list_its_dependencies() {
+    let repo = crates();
+    let registry = Registry::new(&[("lib", &["0.1.0"]), ("tool", &["0.1.0"])]);
+    registry.unlisted("lib");
+    let mut gitlab = GitLab::new();
+    no_crate_tags(&mut gitlab);
+    let writes = gitlab.no_writes();
+
+    let assert = publish(&repo, &gitlab, &registry)
+        .arg("--json")
+        .env("CARGO_REGISTRY_TOKEN", "cio-crates-io")
+        .assert()
+        .code(2)
+        .stderr(contains(
+            "the default Cargo registry does not list `lib` 0.2.0 1 seconds after this run's last \
+             successful publication",
+        ));
+    for mock in writes {
+        mock.assert();
+    }
+    assert!(!registry.queries().contains("cargo publish tool"));
+    assert_eq!(
+        states(&record(&assert.get_output().stdout)),
+        [pair("lib", "failed"), pair("tool", "blocked")]
+    );
+}
+
+/// A crate that names crates.io as its only registry is published through
+/// trusted publishing like one that names none.
+#[test]
+fn crate_that_names_crates_io_is_published_with_the_exchanged_token() {
+    let repo = crates_with("publish = [\"crates-io\"]\n");
+    let registry = Registry::new(&[("lib", &["0.1.0"]), ("tool", &["0.1.0"])]);
+    let mut crates_io = CratesIo::new();
+    let exchanged = crates_io.exchanged();
+    let revoked = crates_io.revocation(204);
+    let mut gitlab = GitLab::new();
+    no_crate_tags(&mut gitlab);
+    let (create, _) = gitlab.releases();
+
+    publish_trusted(&repo, &gitlab, &registry, &crates_io)
+        .assert()
+        .success();
+    exchanged.expect(1).assert();
+    revoked.expect(1).assert();
+    create.expect(2).assert();
+    assert_eq!(registry.crates_io_token(), CRATES_IO_TOKEN);
+    assert_eq!(
+        registry.token_sightings(),
+        "cargo publish CARGO_REGISTRY_TOKEN\ncargo publish CARGO_REGISTRY_TOKEN\n"
+    );
+    assert!(
+        registry
+            .queries()
+            .contains("cargo publish tool@0.2.0 --locked --package tool --registry crates-io"),
+        "{}",
+        registry.queries()
+    );
+}
+
+/// The wait counts from the run's latest publication: a crate that was
+/// published after waiting for the crate it depends on, when the time of
+/// that wait is up, is waited for as long, not asked about once.
+#[test]
+fn unit_published_late_is_waited_for_as_long_as_the_first() {
+    let repo = crates();
+    let registry = Registry::new(&[("lib", &["0.1.0"]), ("tool", &["0.1.0"])]);
+    // Each crate is listed the second time the run asks about it, which is
+    // the end of a wait of one second; each time takes two questions.
+    for name in ["lib", "tool"] {
+        registry.unlisted(name);
+        registry.listed_at_question(name, 3);
+    }
+    let mut gitlab = GitLab::new();
+    no_crate_tags(&mut gitlab);
+    let (create, _) = gitlab.releases();
+
+    let assert = publish(&repo, &gitlab, &registry)
+        .arg("--json")
+        .env("CARGO_REGISTRY_TOKEN", "cio-crates-io")
+        .assert()
+        .success()
+        .stderr(contains(
+            "Waiting for at most 1 seconds until the registries list `lib` 0.2.0.",
+        ))
+        .stderr(contains(
+            "Waiting for at most 1 seconds until the registries list `tool` 0.2.0.",
+        ));
+    assert_eq!(
+        states(&record(&assert.get_output().stdout)),
+        [pair("lib", "published"), pair("tool", "published")]
+    );
+    create.expect(2).assert();
+}
+
+/// A run whose standard error is closed, as when the reader of its pipe is
+/// gone, still revokes the token it exchanged, and goes on.
+#[test]
+fn crates_io_token_is_revoked_when_standard_error_is_closed() {
+    let repo = crates();
+    let registry = Registry::new(&[("lib", &["0.1.0"]), ("tool", &["0.1.0"])]);
+    let mut crates_io = CratesIo::new();
+    let exchanged = crates_io.exchanged();
+    let revoked = crates_io.revocation(204);
+    let mut gitlab = GitLab::new();
+    no_crate_tags(&mut gitlab);
+    let (create, _) = gitlab.releases();
+
+    let mut child = publish_trusted_process(&repo, &gitlab, &registry, &crates_io)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(child.stderr.take());
+    assert_eq!(child.wait().unwrap().code(), Some(0));
+
+    exchanged.expect(1).assert();
+    revoked.expect(1).assert();
+    create.expect(2).assert();
+    assert_eq!(registry.versions("tool"), ["0.1.0", "0.2.0"]);
+}
+
+/// A run that ends at closed standard output, as under `| head -n 1`,
+/// still revokes the token it exchanged.
+#[test]
+fn crates_io_token_is_revoked_when_standard_output_is_closed() {
+    use std::io::BufRead;
+    let repo = crates();
+    let registry = Registry::new(&[("lib", &["0.1.0"]), ("tool", &["0.1.0"])]);
+    let mut crates_io = CratesIo::new();
+    let exchanged = crates_io.exchanged();
+    let revoked = crates_io.revocation(204);
+    let mut gitlab = GitLab::new();
+    no_crate_tags(&mut gitlab);
+    let writes = gitlab.no_writes();
+
+    let mut child = publish_trusted_process(&repo, &gitlab, &registry, &crates_io)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdout = std::io::BufReader::new(child.stdout.take().unwrap());
+    let mut first = String::new();
+    stdout.read_line(&mut first).unwrap();
+    assert!(first.starts_with("Publishing from "), "{first}");
+    drop(stdout);
+    assert_eq!(child.wait().unwrap().code(), Some(2));
+
+    // The run stopped at its next line, after it published `lib`.
+    let queries = registry.queries();
+    assert!(queries.contains("cargo publish lib@0.2.0"), "{queries}");
+    assert!(!queries.contains("cargo publish tool"), "{queries}");
+    exchanged.expect(1).assert();
+    revoked.expect(1).assert();
+    for mock in writes {
+        mock.assert();
+    }
+}
+
+/// The token is revoked once the last crate is published, before the wait
+/// for the registries, not after it.
+#[test]
+fn crates_io_token_is_revoked_before_the_wait_for_the_registries() {
+    let repo = crates();
+    let registry = Registry::new(&[("lib", &["0.1.0"]), ("tool", &["0.1.0"])]);
+    registry.unlisted("tool");
+    let mut crates_io = CratesIo::new();
+    crates_io.exchanged();
+    let revoked = crates_io.revocation(204);
+    let mut gitlab = GitLab::new();
+    no_crate_tags(&mut gitlab);
+    gitlab.releases();
+
+    let assert = publish_trusted(&repo, &gitlab, &registry, &crates_io)
+        .arg("--json")
+        .assert()
+        .code(2);
+    revoked.expect(1).assert();
+    let stderr = String::from_utf8_lossy(&assert.get_output().stderr).into_owned();
+    let revoked = stderr.find("Revoked the crates.io token.");
+    let waiting = stderr.find("Waiting for at most 1 seconds until the registries list `tool`");
+    assert!(
+        revoked.is_some() && waiting.is_some() && revoked < waiting,
+        "{stderr}"
+    );
+}
+
+fn tags(record: &Value) -> Vec<(String, String)> {
+    record["tags"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tag| pair(tag["tag"].as_str().unwrap(), tag["state"].as_str().unwrap()))
+        .collect()
+}
+
+fn no_three_crate_tags(gitlab: &mut GitLab) {
+    no_crate_tags(gitlab);
+    gitlab.no_tag("zed-v0.2.0");
+}
+
+/// A later publication moves the end of the wait, so the last wait asks
+/// again about a crate that the wait before its dependent gave up on: the
+/// registry lists `lib` only after `zed` is published, and `lib` gets its
+/// tag in the same run, which fails for `tool` alone.
+#[test]
+fn unit_an_earlier_wait_gave_up_on_is_tagged_once_its_registry_lists_it() {
+    let repo = three_crates();
+    let registry = Registry::new(&[
+        ("lib", &["0.1.0"]),
+        ("tool", &["0.1.0"]),
+        ("zed", &["0.1.0"]),
+    ]);
+    registry.unlisted("lib");
+    // The wait before `tool` asks about `lib` twice, each time with two
+    // questions; the wait after `zed` asks the fifth.
+    registry.listed_at_question("lib", 5);
+    let mut gitlab = GitLab::new();
+    no_three_crate_tags(&mut gitlab);
+    let (create, releases) = gitlab.releases();
+
+    let assert = publish(&repo, &gitlab, &registry)
+        .arg("--json")
+        .env("CARGO_REGISTRY_TOKEN", "cio-crates-io")
+        .assert()
+        .code(2)
+        .stderr(contains(
+            "`tool` is not published, because it depends on `lib`, and the default Cargo \
+             registry does not list `lib` 0.2.0 1 seconds after this run's last successful \
+             publication",
+        ))
+        .stderr(contains(
+            "the release of this commit is incomplete, and `tool-v0.2.0` got no tag and no \
+             release: `tool` 0.2.0 was not published, as `lib` was not listed in time for it to \
+             be published in this run; run the job again",
+        ))
+        // `lib` is released, so nothing waits for it.
+        .stderr(contains("waits for `lib`").not())
+        // Nothing says at the end that the registry does not list `lib`.
+        .stderr(contains("error: the default Cargo registry does not list `lib`").not());
+    let queries = registry.queries();
+    assert!(!queries.contains("cargo publish tool"), "{queries}");
+    assert!(queries.contains("cargo publish zed@0.2.0"), "{queries}");
+    let record = record(&assert.get_output().stdout);
+    assert_eq!(
+        states(&record),
+        [
+            pair("lib", "published"),
+            pair("tool", "blocked"),
+            pair("zed", "published")
+        ]
+    );
+    assert_eq!(
+        tags(&record),
+        [
+            pair("lib-v0.2.0", "created"),
+            pair("tool-v0.2.0", "incomplete"),
+            pair("zed-v0.2.0", "created")
+        ]
+    );
+    create.expect(2).assert();
+    assert_eq!(releases.json()[0]["tag_name"], json!("lib-v0.2.0"));
+}
+
+/// A registry may hold a version although the command that published it
+/// failed. The registry is asked, and a unit it lists is published: the
+/// units that depend on it follow, it is tagged, and the failure is a
+/// warning.
+#[test]
+fn unit_its_registry_lists_after_a_failed_publication_is_released() {
+    let (repo, _, _) = workspace();
+    let registry = Registry::new(&[("core", &["1.0.0"]), ("api", &["1.4.2"])]);
+    registry.fail_after_accepting("core", "npm error code E500");
+    let mut gitlab = GitLab::new();
+    gitlab.no_tag("core-v2.0.0");
+    gitlab.no_tag("api-v1.4.3");
+    let (create, _) = gitlab.releases();
+
+    let assert = publish(&repo, &gitlab, &registry)
+        .arg("--json")
+        .assert()
+        .success()
+        .stderr(contains("warning: cannot publish `core` 2.0.0 to"))
+        .stderr(contains(
+            "the npm registry the environment configures lists the version all the same, so it \
+             is released",
+        ))
+        .stderr(contains("error:").not());
+    let record = record(&assert.get_output().stdout);
+    assert_eq!(
+        states(&record),
+        [pair("core", "published"), pair("api", "published")]
+    );
+    assert_eq!(
+        tags(&record),
+        [
+            pair("core-v2.0.0", "created"),
+            pair("api-v1.4.3", "created")
+        ]
+    );
+    create.expect(2).assert();
+    assert_eq!(registry.versions("api"), ["1.4.2", "1.4.3"]);
+}
+
+/// The registry is asked again in the last wait about a unit whose
+/// publication failed, without waiting for it: `lib`, which its registry
+/// lists only after `zed` is published, is tagged, and the run fails for
+/// `tool`, which was not published in the meantime.
+#[test]
+fn unit_listed_later_after_a_failed_publication_is_tagged() {
+    let repo = three_crates();
+    let registry = Registry::new(&[
+        ("lib", &["0.1.0"]),
+        ("tool", &["0.1.0"]),
+        ("zed", &["0.1.0"]),
+    ]);
+    registry.unlisted("lib");
+    registry.fail_after_accepting("lib", "error: failed to publish to registry");
+    // The question after the failed publication takes two; the wait after
+    // `zed` asks the third.
+    registry.listed_at_question("lib", 3);
+    let mut gitlab = GitLab::new();
+    no_three_crate_tags(&mut gitlab);
+    let (create, _) = gitlab.releases();
+
+    let assert = publish(&repo, &gitlab, &registry)
+        .arg("--json")
+        .env("CARGO_REGISTRY_TOKEN", "cio-crates-io")
+        .assert()
+        .code(2)
+        .stderr(contains("warning: cannot publish `lib` 0.2.0 to"))
+        .stderr(contains("error: cannot publish `lib`").not())
+        // `lib` is released in the end, so no error says that it is not
+        // published or that `tool` waits for it.
+        .stderr(contains(
+            "`tool` is not published, because `lib`, which it depends on, was not listed in \
+             time for it to be published in this run",
+        ))
+        .stderr(contains(
+            "`tool` 0.2.0 was not published, as `lib` was not listed in time for it to be \
+             published in this run; run the job again",
+        ))
+        .stderr(contains("`lib`, which it depends on, is not published").not())
+        .stderr(contains("waits for `lib`").not());
+    let record = record(&assert.get_output().stdout);
+    assert_eq!(
+        states(&record),
+        [
+            pair("lib", "published"),
+            pair("tool", "blocked"),
+            pair("zed", "published")
+        ]
+    );
+    assert_eq!(
+        tags(&record),
+        [
+            pair("lib-v0.2.0", "created"),
+            pair("tool-v0.2.0", "incomplete"),
+            pair("zed-v0.2.0", "created")
+        ]
+    );
+    create.expect(2).assert();
+}
+
+/// A publication that failed and that the registry does not list still
+/// fails the run, with its failure ahead of the units that waited for it.
+#[test]
+fn failed_publication_the_registry_does_not_list_fails_the_run() {
+    let (repo, _, _) = workspace();
+    let registry = Registry::new(&[("core", &["1.0.0"]), ("api", &["1.4.2"])]);
+    registry.fail("core", "npm error code E500");
+    let mut gitlab = GitLab::new();
+    gitlab.no_tag("core-v2.0.0");
+    gitlab.no_tag("api-v1.4.3");
+    let writes = gitlab.no_writes();
+
+    let assert = publish(&repo, &gitlab, &registry)
+        .arg("--json")
+        .assert()
+        .code(2)
+        .stderr(contains(
+            "the release of this commit is incomplete, and `core-v2.0.0`, `api-v1.4.3` got no \
+             tag and no release: `core` 2.0.0 could not be published; `api` 1.4.3 was not \
+             published, as it waits for `core`; run the job again",
+        ));
+    for mock in writes {
+        mock.assert();
+    }
+    let errors: Vec<String> = record(&assert.get_output().stdout)["errors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|error| error.as_str().unwrap().to_string())
+        .collect();
+    assert!(
+        errors[0].starts_with("cannot publish `core` 2.0.0 to"),
+        "{errors:?}"
+    );
+    assert!(
+        errors[1].starts_with("`api` is not published"),
+        "{errors:?}"
+    );
+    // The registry was asked after the failure.
+    let queries = registry.queries();
+    let failed = queries.find("npm publish core@2.0.0").unwrap();
+    assert!(
+        queries[failed..].contains("npm view core versions --json"),
+        "{queries}"
+    );
+}
+
+/// A registry that cannot answer before anything is published stops the
+/// run: nothing is published or tagged, a unit that is listed included, and
+/// the run says to run the job again.
+#[test]
+fn registry_that_cannot_answer_before_any_publication_stops_the_run() {
+    let repo = crates();
+    let registry = Registry::new(&[("lib", &["0.1.0"]), ("tool", &["0.1.0", "0.2.0"])]);
+    registry.unanswered(
+        "lib",
+        "error: failed to query replaced source registry `crates-io`",
+    );
+    let mut gitlab = GitLab::new();
+    no_crate_tags(&mut gitlab);
+    let writes = gitlab.no_writes();
+
+    publish(&repo, &gitlab, &registry)
+        .env("CARGO_REGISTRY_TOKEN", "cio-crates-io")
+        .assert()
+        .code(2)
+        .stdout(contains("`tool` 0.2.0 is in"))
+        .stdout(contains(
+            "Nothing was published, uploaded or tagged; run the job again once the registries \
+             answer.",
+        ))
+        .stderr(contains(
+            "cannot tell whether the default Cargo registry holds `lib` 0.2.0",
+        ));
+    for mock in writes {
+        mock.assert();
+    }
+    assert!(!registry.queries().contains("cargo publish"));
+}
+
+/// The run's last error says of each unit what is true of it: of a unit
+/// whose registry could not answer, not that the registry does not list it.
+#[test]
+fn unit_whose_registry_cannot_answer_after_its_publication_is_named_so() {
+    let repo = crates();
+    let registry = Registry::new(&[("lib", &["0.1.0"]), ("tool", &["0.1.0"])]);
+    registry.unlisted("lib");
+    registry.unanswered_after_publishing("lib", "error: failed to query the registry");
+    let mut gitlab = GitLab::new();
+    no_crate_tags(&mut gitlab);
+    let writes = gitlab.no_writes();
+
+    publish(&repo, &gitlab, &registry)
+        .env("CARGO_REGISTRY_TOKEN", "cio-crates-io")
+        .assert()
+        .code(2)
+        .stderr(contains(
+            "the release of this commit is incomplete, and `lib-v0.2.0`, `tool-v0.2.0` got no \
+             tag and no release: the default Cargo registry could not say whether it lists \
+             `lib` 0.2.0; `tool` 0.2.0 was not published, as it waits for `lib`; run the job \
+             again",
+        ))
+        // The error about `lib` itself says the same.
+        .stderr(contains(
+            "error: the default Cargo registry could not say whether it lists `lib` 0.2.0 1 \
+             seconds after this run's last successful publication: `cargo info lib@0.2.0`: ",
+        ))
+        .stderr(contains("does not list `lib`").not())
+        .stderr(contains("its last answer").not());
+    for mock in writes {
+        mock.assert();
+    }
+}
+
+/// A job's start that cannot be read leaves the run without the limit by
+/// the job's timeout, which a warning says, naming the variable.
+#[test]
+fn unreadable_job_start_is_warned_about() {
+    let (repo, _, _) = workspace();
+    let registry = Registry::new(&[("core", &["1.0.0"]), ("api", &["1.4.2"])]);
+    let mut gitlab = GitLab::new();
+    gitlab.no_tag("core-v2.0.0");
+    gitlab.no_tag("api-v1.4.3");
+    let (create, _) = gitlab.releases();
+
+    // With a start that could be read, this timeout would publish nothing.
+    publish(&repo, &gitlab, &registry)
+        .env("CI_JOB_STARTED_AT", "31 January 2026, 16:47")
+        .env("CI_JOB_TIMEOUT", "240")
+        .assert()
+        .success()
+        .stderr(contains(
+            "warning: `CI_JOB_STARTED_AT` is `31 January 2026, 16:47`, which is not a time as \
+             GitLab writes it, so the job's timeout does not limit this run",
+        ));
+    create.expect(2).assert();
+}
+
+/// `lib` 0.2.0 and `tool` 0.2.0 released by an earlier commit, and `tool`
+/// 0.3.0, which depends on `lib`, by the commit at HEAD. Returns the
+/// repository and the earlier release commit.
+fn tool_released_after_lib() -> (Repo, String) {
+    let repo = crates();
+    let first = repo.git(&["rev-parse", "HEAD"]);
+    repo.write(
+        "tool/Cargo.toml",
+        &repo.read("tool/Cargo.toml").replace(
+            "version = \"0.2.0\"\nedition",
+            "version = \"0.3.0\"\nedition",
+        ),
+    );
+    repo.write(
+        ".cutwater/versions.toml",
+        "[units]\nlib = \"0.2.0\"\ntool = \"0.3.0\"\n",
+    );
+    repo.write(
+        "tool/CHANGELOG.md",
+        "# tool\n\n## 0.3.0\n\n### Minor Changes\n\n- More.\n\n## 0.2.0\n\n- Add.\n",
+    );
+    repo.run("cargo", &["generate-lockfile", "--offline"]);
+    repo.commit("Release tool");
+    (repo, first)
+}
+
+/// A registry that cannot answer about an earlier release is not one that
+/// lacks it: the release may be published, so the run says that the
+/// registry could not answer and to run the job again, and does not send
+/// the reader to the earlier release's pipeline.
+#[test]
+fn dependent_of_an_earlier_release_its_registry_cannot_answer_about_is_told_to_run_again() {
+    let (repo, first) = tool_released_after_lib();
+    let registry = Registry::new(&[("lib", &["0.1.0", "0.2.0"]), ("tool", &["0.1.0", "0.2.0"])]);
+    registry.unanswered("lib", "error: failed to get a 200 OK response, got 503");
+    let mut gitlab = GitLab::new();
+    gitlab.no_tag("lib-v0.2.0");
+    gitlab.no_tag("tool-v0.3.0");
+    gitlab.pipeline(&first, "success");
+    let writes = gitlab.no_writes();
+
+    let assert = publish(&repo, &gitlab, &registry)
+        .arg("--json")
+        .env("CARGO_REGISTRY_TOKEN", "cio-crates-io")
+        .assert()
+        .code(2)
+        .stderr(contains(
+            "cannot tell whether the default Cargo registry holds `lib` 0.2.0",
+        ))
+        .stderr(contains(
+            "`tool` is not published, because the default Cargo registry could not say whether \
+             it holds `lib` 0.2.0, which it depends on; run the job again",
+        ))
+        .stderr(contains(
+            "the release of this commit is incomplete, and `tool-v0.3.0` got no tag and no \
+             release: `tool` 0.3.0 was not published, as the default Cargo registry could not \
+             say whether it holds the earlier release `lib` 0.2.0; run the job again, which \
+             publishes only what is still missing",
+        ))
+        .stderr(contains("is missing from its registry").not())
+        .stderr(contains("once the pipeline").not());
+    for mock in writes {
+        mock.assert();
+    }
+    assert!(!registry.queries().contains("cargo publish"));
+    assert_eq!(
+        states(&record(&assert.get_output().stdout)),
+        [pair("lib", "unknown"), pair("tool", "blocked")]
+    );
+}
+
+/// How often `text` occurs in `output`.
+fn count(output: &[u8], text: &str) -> usize {
+    String::from_utf8_lossy(output).matches(text).count()
+}
+
+/// A crate that one dependency holds back whatever the registries list is
+/// not made to wait for another: `zz` depends on `lib`, which is not listed
+/// in time, and on `tool`, which was therefore not published. The run waits
+/// for `lib` before `tool` and in the last wait, and not before `zz`.
+#[test]
+fn crate_that_another_dependency_holds_back_waits_for_none() {
+    let repo = crate_workspace(
+        "",
+        &[
+            ("lib", &[]),
+            ("tool", &["lib"]),
+            ("zed", &[]),
+            ("zz", &["lib", "tool"]),
+        ],
+    );
+    let registry = Registry::new(&[
+        ("lib", &["0.1.0"]),
+        ("tool", &["0.1.0"]),
+        ("zed", &["0.1.0"]),
+        ("zz", &["0.1.0"]),
+    ]);
+    registry.unlisted("lib");
+    registry.unlisted("zed");
+    let mut gitlab = GitLab::new();
+    no_three_crate_tags(&mut gitlab);
+    gitlab.no_tag("zz-v0.2.0");
+    let writes = gitlab.no_writes();
+
+    let assert = publish(&repo, &gitlab, &registry)
+        .env("CARGO_REGISTRY_TOKEN", "cio-crates-io")
+        .assert()
+        .code(2)
+        // The last wait has its whole time, counted from `zed`: a wait
+        // before `zz` would have used it up.
+        .stdout(contains(
+            "Waiting for at most 1 seconds until the registries list `lib` 0.2.0, `zed` 0.2.0.",
+        ))
+        .stderr(contains(
+            "`zz` is not published, because `tool`, which it depends on, is not published",
+        ));
+    // The wait for `lib` alone is the one before `tool`.
+    assert_eq!(
+        count(
+            &assert.get_output().stdout,
+            "until the registries list `lib` 0.2.0."
+        ),
+        1
+    );
+    for mock in writes {
+        mock.assert();
+    }
+    let queries = registry.queries();
+    assert!(queries.contains("cargo publish zed@0.2.0"), "{queries}");
+    assert!(!queries.contains("cargo publish tool"), "{queries}");
+    assert!(!queries.contains("cargo publish zz"), "{queries}");
+}
+
+/// A publication that failed does not move the end of the wait: after
+/// `zed` is refused, the run asks once more about `lib`, which the wait
+/// before `tool` gave up on, and does not wait for it a second time. The
+/// error counts the time from the last publication that succeeded.
+#[test]
+fn failed_publication_does_not_prolong_the_wait() {
+    let repo = three_crates();
+    let registry = Registry::new(&[
+        ("lib", &["0.1.0"]),
+        ("tool", &["0.1.0"]),
+        ("zed", &["0.1.0"]),
+    ]);
+    registry.unlisted("lib");
+    registry.fail("zed", "error: failed to publish to registry");
+    let mut gitlab = GitLab::new();
+    no_three_crate_tags(&mut gitlab);
+    let writes = gitlab.no_writes();
+
+    let assert = publish(&repo, &gitlab, &registry)
+        .env("CARGO_REGISTRY_TOKEN", "cio-crates-io")
+        .assert()
+        .code(2)
+        .stderr(contains("cannot publish `zed` 0.2.0"))
+        .stderr(contains(
+            "error: the default Cargo registry does not list `lib` 0.2.0 1 seconds after this \
+             run's last successful publication; run the job again once the registry lists it",
+        ));
+    // The one wait is the one before `tool`.
+    assert_eq!(count(&assert.get_output().stdout, "Waiting for at most"), 1);
+    for mock in writes {
+        mock.assert();
+    }
+    // The last wait still asked about `lib` after `zed` was refused.
+    let queries = registry.queries();
+    let refused = queries.find("cargo publish zed@0.2.0").unwrap();
+    assert!(
+        queries[refused..].contains("cargo info lib@0.2.0"),
+        "{queries}"
+    );
 }

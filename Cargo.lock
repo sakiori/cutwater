@@ -513,6 +513,7 @@ version = "0.3.0"
 dependencies = [
  "anyhow",
  "assert_cmd",
+ "base64 0.22.1",
  "bstr",
  "cargo_metadata",
  "clap",
@@ -531,6 +532,7 @@ dependencies = [
  "petgraph",
  "petname",
  "predicates",
+ "reqwest",
  "roxmltree",
  "schemars",
  "semver",

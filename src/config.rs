@@ -123,9 +123,13 @@ fn token_variable() -> String {
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
 pub struct PublishSettings {
-    /// How many seconds `publish` waits, after publishing a version, for its
-    /// registry to list it before it counts the version as published and
-    /// tags it; it fails when the registry still does not list it then.
+    /// How many seconds after its latest successful publication `publish`
+    /// stops waiting for the registries to list the versions a commit
+    /// releases, so a version published late is waited for as long as the
+    /// first; a publication that fails does not prolong the wait. A
+    /// version that its registry does not list by then gets no tag and
+    /// fails the run. In the last five minutes of the job's timeout, which
+    /// are left to the tags, `publish` neither waits nor publishes.
     #[serde(default = "registry_timeout")]
     #[schemars(range(min = 1))]
     pub registry_timeout: u64,
@@ -140,7 +144,7 @@ impl Default for PublishSettings {
 }
 
 fn registry_timeout() -> u64 {
-    600
+    1800
 }
 
 /// A repository check: a command that a step runs after its own checks.

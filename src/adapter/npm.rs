@@ -16,7 +16,7 @@ use super::{
     Edge, EdgeKind, FileWrite, InspectRequest, Inspection, Location, LockfileRequest, Lockfiles,
     PackageProblem, PrepareRequest, Prepared, Publication, Publications, PublishOutcome,
     PublishRequest, Published, PublishedRequest, Tools, ToolsRequest, UnitRef, UnitVersion,
-    WriteRequest, Writes, join, nearest_lockfiles, publication, run_tool,
+    WriteRequest, Writes, id_token_expiry, join, nearest_lockfiles, publication, run_tool,
 };
 
 pub struct Npm;
@@ -447,8 +447,17 @@ impl Adapter for Npm {
             if already_published(&message) {
                 PublishOutcome::AlreadyPresent { message }
             } else {
+                // npm's trusted publishing exchanges NPM_ID_TOKEN as it
+                // publishes each package, and signs the provenance with
+                // SIGSTORE_ID_TOKEN; with an expired one npm reports only
+                // that it lacks authentication.
+                let expiry = ["NPM_ID_TOKEN", "SIGSTORE_ID_TOKEN"]
+                    .into_iter()
+                    .find_map(id_token_expiry)
+                    .map(|expiry| format!("{expiry}; "))
+                    .unwrap_or_default();
                 PublishOutcome::Failed {
-                    message: format!("`npm publish` failed: {message}"),
+                    message: format!("{expiry}`npm publish` failed: {message}"),
                 }
             }
         };

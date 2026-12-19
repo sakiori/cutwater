@@ -1,10 +1,13 @@
 //! `publish`: publication from the release commit. In the pipeline of a
 //! unit's release commit it publishes, in the order of publication, what
-//! the unit's registry lacks, uploads the unit's release assets, and then
-//! tags the release commit and creates the GitLab release of every unit or
-//! fixed group whose members are all published. In the pipeline of any
-//! other commit it publishes and tags nothing, and checks that the earlier
-//! releases were published.
+//! the unit's registry lacks, waits for the registries to list all of it,
+//! uploads the unit's release assets, and then tags the release commit and
+//! creates the GitLab release of every unit, or fixed group with all its
+//! members, that its registry lists, whether this run published it or an
+//! earlier one. A unit that is not listed gets none and fails the run, and
+//! a later run completes the release. In the pipeline of any other commit
+//! it publishes and tags nothing, and checks that the earlier releases were
+//! published.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::process::ExitCode;
@@ -40,6 +43,10 @@ const ADMINISTRATOR: u32 = 60;
 /// How long `publish` waits between two questions to a registry.
 const POLL_INTERVAL: Duration = Duration::from_secs(5);
 
+/// The part of the job's timeout that the waits for the registries leave to
+/// what follows them: the uploads, the tags, the releases and the record.
+const ROOM_FOR_TAGS: Duration = Duration::from_secs(300);
+
 pub fn run(args: &PublishArgs) -> Result<ExitCode> {
     let repo = Repository::open()?;
     super::check_pipeline("publish", &repo.config.default_branch)?;
@@ -54,13 +61,33 @@ pub fn run(args: &PublishArgs) -> Result<ExitCode> {
         BotCommand::Publish,
     )?)?;
     let clock = SystemClock::new();
+    let _publishing = Publishing;
     if let Err(err) = run.publish(&forge, &clock, &output) {
         if crate::output::is_broken_pipe(&err) {
             return Err(err);
         }
         run.fail(Severity::Trouble, format!("{err:#}"));
     }
+    run.finish_publishing(|_| true);
     run.finish(&output)
+}
+
+/// Gives back what the adapters took for the run's publications, such as a
+/// registry token, on every way out of the run: an error and a panic too.
+/// The run itself does so as soon as an adapter has published its last
+/// unit, so this finds something left only where the run was cut short.
+struct Publishing;
+
+impl Drop for Publishing {
+    fn drop(&mut self) {
+        use std::io::Write;
+        for kind in AdapterKind::ALL {
+            for warning in kind.adapter().finish_publishing() {
+                // Standard error may be closed as well.
+                let _ = writeln!(std::io::stderr(), "warning: {warning}");
+            }
+        }
+    }
 }
 
 /// Where the account of a run goes: standard output, or standard error
@@ -109,14 +136,180 @@ impl Clock for SystemClock {
     }
 }
 
-/// Asks `listed` until it says yes, every [`POLL_INTERVAL`], for at most
-/// `timeout`; whether it said yes, and its last problem.
+/// When a run stops waiting for the registries: `publish.registry-timeout`
+/// after its latest publication that succeeded, so that a unit published
+/// late is waited for as long as the first, and never later than the job's
+/// timeout allows, which bounds all the waits of the run together.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Deadline {
+    timeout: Duration,
+    /// When the run began to publish or last published a unit with
+    /// success, on its clock.
+    since: Duration,
+    /// The moment on the run's clock that leaves the job [`ROOM_FOR_TAGS`]
+    /// before its timeout; `None` outside a job.
+    limit: Option<Duration>,
+}
+
+impl Deadline {
+    /// The deadline of a run that begins to publish at `start`, in a job
+    /// with `left` until its timeout.
+    pub fn new(start: Duration, timeout: Duration, left: Option<Duration>) -> Deadline {
+        Deadline {
+            timeout,
+            since: start,
+            limit: left.map(|left| start + left.saturating_sub(ROOM_FOR_TAGS)),
+        }
+    }
+
+    /// Counts the wait from `now`, when a publication ended with success.
+    pub fn published(&mut self, now: Duration) {
+        self.since = now;
+    }
+
+    /// The moment the waits end, on the run's clock.
+    pub fn at(&self) -> Duration {
+        let at = self.since + self.timeout;
+        self.limit.map_or(at, |limit| at.min(limit))
+    }
+
+    /// Whether the job's timeout ends the waits, not
+    /// `publish.registry-timeout`.
+    pub fn for_job(&self) -> bool {
+        self.limit
+            .is_some_and(|limit| limit < self.since + self.timeout)
+    }
+
+    /// Whether the job's timeout leaves no time for another publication
+    /// and the wait for it.
+    pub fn closed(&self, now: Duration) -> bool {
+        self.limit.is_some_and(|limit| now >= limit)
+    }
+}
+
+/// How long the job may still run: GitLab names its start and its timeout
+/// in `CI_JOB_STARTED_AT` and `CI_JOB_TIMEOUT`. `None` outside a job, and
+/// the warning to print where the two do not tell.
+fn job_time_left() -> Result<Option<Duration>, String> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |now| now.as_secs());
+    time_left(
+        std::env::var("CI_JOB_STARTED_AT").ok().as_deref(),
+        std::env::var("CI_JOB_TIMEOUT").ok().as_deref(),
+        now,
+    )
+}
+
+/// [`job_time_left`] of a job with the two variables' values, `now` seconds
+/// after 1970.
+fn time_left(
+    started: Option<&str>,
+    timeout: Option<&str>,
+    now: u64,
+) -> Result<Option<Duration>, String> {
+    let unreadable = |problem: String| {
+        format!(
+            "{problem}, so the job's timeout does not limit this run: it may begin a publication \
+             or wait for the registries until the job ends, which leaves no time for the tags"
+        )
+    };
+    let (started, timeout) = match (started, timeout) {
+        (None, None) => return Ok(None),
+        (Some(started), Some(timeout)) => (started, timeout),
+        (Some(_), None) => {
+            return Err(unreadable(
+                "`CI_JOB_STARTED_AT` is set without `CI_JOB_TIMEOUT`".to_string(),
+            ));
+        }
+        (None, Some(_)) => {
+            return Err(unreadable(
+                "`CI_JOB_TIMEOUT` is set without `CI_JOB_STARTED_AT`".to_string(),
+            ));
+        }
+    };
+    let end = unix_time(started)
+        .ok_or_else(|| {
+            unreadable(format!(
+                "`CI_JOB_STARTED_AT` is `{started}`, which is not a time as GitLab writes it"
+            ))
+        })?
+        .checked_add(timeout.parse().map_err(|_| {
+            unreadable(format!(
+                "`CI_JOB_TIMEOUT` is `{timeout}`, which is not a number of seconds"
+            ))
+        })?)
+        .ok_or_else(|| {
+            unreadable(format!(
+                "`CI_JOB_TIMEOUT` is `{timeout}`, which is no timeout of a job"
+            ))
+        })?;
+    Ok(Some(Duration::from_secs(end.saturating_sub(now))))
+}
+
+/// The seconds since 1970 of a time written as GitLab writes it, in UTC,
+/// `2026-01-31T16:47:55Z`, or with the offset of the instance's time zone,
+/// `2026-01-31T17:47:55+01:00`.
+fn unix_time(text: &str) -> Option<u64> {
+    let (date, time) = text.split_once('T')?;
+    // The seconds the written time is ahead of UTC.
+    let (time, ahead) = match time.strip_suffix('Z') {
+        Some(time) => (time, 0),
+        None => {
+            let (time, offset) = time.split_at(time.rfind(['+', '-'])?);
+            let (hours, minutes) = offset[1..].split_once(':')?;
+            let two_digits = |text: &str| -> Option<i64> {
+                (text.len() == 2 && text.bytes().all(|byte| byte.is_ascii_digit()))
+                    .then(|| text.parse().ok())?
+            };
+            let (hours, minutes) = (two_digits(hours)?, two_digits(minutes)?);
+            if hours > 23 || minutes > 59 {
+                return None;
+            }
+            let ahead = hours * 3600 + minutes * 60;
+            (
+                time,
+                if offset.starts_with('-') {
+                    -ahead
+                } else {
+                    ahead
+                },
+            )
+        }
+    };
+    let numbers = |text: &str, separator: char| -> Option<[u64; 3]> {
+        let parts: Vec<u64> = text
+            .split(separator)
+            .map(|part| part.parse().ok())
+            .collect::<Option<_>>()?;
+        parts.try_into().ok()
+    };
+    let [year, month, day] = numbers(date, '-')?;
+    let [hour, minute, second] = numbers(time, ':')?;
+    if year < 1970 || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    if hour > 23 || minute > 59 || second > 60 {
+        return None;
+    }
+    // The days before the date, counting years from March, so that the leap
+    // day ends a year.
+    let year = if month <= 2 { year - 1 } else { year };
+    let months = (month + 9) % 12;
+    let days = year * 365 + year / 4 - year / 100 + year / 400 + (months * 153 + 2) / 5 + day - 1;
+    // As many days lie before 1970-01-01.
+    let days = days.checked_sub(719_468)?;
+    (days * 86_400 + hour * 3600 + minute * 60 + second).checked_add_signed(-ahead)
+}
+
+/// Asks `listed` until it says yes, every [`POLL_INTERVAL`], until
+/// `deadline` on the clock, and once where that has passed; whether it said
+/// yes, and its last problem.
 pub fn wait_listed(
     clock: &dyn Clock,
-    timeout: Duration,
+    deadline: Duration,
     mut listed: impl FnMut() -> Result<bool, String>,
 ) -> (bool, Option<String>) {
-    let deadline = clock.now() + timeout;
     loop {
         let problem = match listed() {
             Ok(true) => return (true, None),
@@ -175,7 +368,8 @@ pub enum UnitState {
     Missing,
     /// Publishing it failed.
     Failed,
-    /// Not published, because a unit it depends on was not.
+    /// Not published: a unit it depends on was not, or the job's timeout
+    /// left no time for it.
     Blocked,
     /// Its registry could not say whether it holds it.
     Unknown,
@@ -221,7 +415,8 @@ pub enum TagState {
     WouldCreate,
     /// A dry run would create the release of the existing tag.
     WouldCreateRelease,
-    /// Not every unit of the tag is published, so it is not created yet.
+    /// Not every unit of the tag is in its registry, so it is not created
+    /// yet.
     Incomplete,
 }
 
@@ -301,8 +496,8 @@ struct Run<'r> {
     /// The units each unit depends on for publication.
     dependencies: BTreeMap<String, BTreeSet<String>>,
     /// The units of earlier releases whose registries lack their released
-    /// version, or could not say.
-    unavailable: BTreeSet<String>,
+    /// version, or could not say, each with which of the two.
+    unavailable: BTreeMap<String, Earlier>,
     /// The released version of every unit, as the manifest holds it.
     versions: Vec<VersionWrite>,
     /// The directory the adapters share across the run's publications.
@@ -345,7 +540,7 @@ impl<'r> Run<'r> {
             released: Vec::new(),
             owners: Vec::new(),
             dependencies,
-            unavailable: BTreeSet::new(),
+            unavailable: BTreeMap::new(),
             versions: manifest
                 .units
                 .iter()
@@ -449,6 +644,18 @@ impl<'r> Run<'r> {
 
     fn warn(&mut self, message: String) {
         self.record.warnings.push(message);
+    }
+
+    /// Ends the publications of the adapters that `ended` names, which
+    /// revokes a registry token an adapter holds; a second time ends nothing.
+    fn finish_publishing(&mut self, ended: impl Fn(AdapterKind) -> bool) {
+        for kind in AdapterKind::ALL {
+            if ended(kind) {
+                for warning in kind.adapter().finish_publishing() {
+                    self.warn(warning);
+                }
+            }
+        }
     }
 
     fn unit_ref(&self, unit: &Released) -> UnitRef {
@@ -567,7 +774,7 @@ impl<'r> Run<'r> {
                     ));
                     (UnitState::Missing, registry)
                 }
-                Answer::Unknown(registry, problem) => {
+                Answer::Unknown(registry, problem) | Answer::Unbuilt(registry, problem) => {
                     self.fail(
                         Severity::Trouble,
                         format!("cannot tell whether {registry} holds {label}: {problem}"),
@@ -575,8 +782,16 @@ impl<'r> Run<'r> {
                     (UnitState::Unknown, registry)
                 }
             };
-            if matches!(state, UnitState::Missing | UnitState::Unknown) {
-                self.unavailable.insert(self.released[member].name.clone());
+            let name = self.released[member].name.clone();
+            match state {
+                UnitState::Missing => {
+                    self.unavailable.insert(name, Earlier::Missing);
+                }
+                UnitState::Unknown => {
+                    self.unavailable
+                        .insert(name, Earlier::Unanswered(registry.clone()));
+                }
+                _ => {}
             }
             self.push_unit(member, Some(registry), state, None);
         }
@@ -662,9 +877,13 @@ impl<'r> Run<'r> {
             }
         }
         let answers = self.ask_registries(&members)?;
-        let mut states: BTreeMap<usize, (UnitState, Option<String>, Option<String>)> =
-            BTreeMap::new();
+        let mut states: BTreeMap<usize, UnitFate> = BTreeMap::new();
+        // Whether a registry did not answer, and whether a release build
+        // failed before its registry was asked.
+        let (mut unanswered, mut unbuilt) = (false, false);
         for (&member, answer) in members.iter().zip(answers) {
+            unanswered |= matches!(answer, Answer::Unknown(..));
+            unbuilt |= matches!(answer, Answer::Unbuilt(..));
             let own_commit = self.released[member].release_commit == self.head;
             let unit = &self.released[member];
             let state = match answer {
@@ -681,7 +900,7 @@ impl<'r> Run<'r> {
                     self.fail(Severity::Violation, message);
                     (UnitState::Missing, Some(registry), None)
                 }
-                Answer::Unknown(registry, problem) => {
+                Answer::Unknown(registry, problem) | Answer::Unbuilt(registry, problem) => {
                     let message = format!(
                         "cannot tell whether {registry} holds `{}` {}: {problem}",
                         unit.name, unit.version
@@ -704,29 +923,127 @@ impl<'r> Run<'r> {
             }
         }
         if self.record.errors.len() > earlier_errors {
-            output.say("Nothing was published, uploaded or tagged.")?;
+            // A registry that does not answer may answer the next run, and
+            // a release build fails again until it is mended; the other
+            // failures say themselves what they need.
+            output.say(match (unanswered, unbuilt) {
+                (true, false) => {
+                    "Nothing was published, uploaded or tagged; run the job again once the \
+                     registries answer."
+                }
+                (false, true) => {
+                    "Nothing was published, uploaded or tagged; a release build failed, and \
+                     running the job again helps only once it succeeds."
+                }
+                (true, true) => {
+                    "Nothing was published, uploaded or tagged; a release build failed, and \
+                     running the job again helps only once it succeeds and the registries answer."
+                }
+                (false, false) => "Nothing was published, uploaded or tagged.",
+            })?;
             for (member, (state, registry, dist_tag)) in states {
                 self.push_unit(member, registry, state, dist_tag);
             }
             return Ok(());
         }
 
-        // What the registries lack: earlier releases that are missing, and
-        // the units of this run that fail or wait for them.
-        let mut unpublished = self.unavailable.clone();
-        for &member in &members {
-            let (state, registry, _) = states[&member].clone();
-            if state != UnitState::WouldPublish {
-                continue;
+        // What the registries lack or were not seen to list in time:
+        // earlier releases that are missing, and the units of this run that
+        // fail or wait for them. A unit is published only after the units it
+        // depends on.
+        let mut unpublished: BTreeSet<String> = self.unavailable.keys().cloned().collect();
+        // What this run published and no registry was seen to list yet.
+        let mut unlisted: Vec<usize> = Vec::new();
+        // The units whose wait before a dependent crate ran out, each with
+        // what its registry then said.
+        let mut overdue: BTreeMap<String, String> = BTreeMap::new();
+        // The units whose publication failed, each with the failure and its
+        // place among the run's errors: the registry has the last word.
+        let mut failed: Vec<(usize, usize, String)> = Vec::new();
+        // Why a unit is not in its registry when the run tags.
+        let mut left: BTreeMap<usize, Left> = BTreeMap::new();
+        // The errors that say of a unit that it is not published, each with
+        // its place among the run's errors, the unit it holds back and the
+        // unit itself: the last wait may find it listed.
+        let mut said_unpublished: Vec<(usize, String, String)> = Vec::new();
+        let missing: Vec<usize> = members
+            .iter()
+            .copied()
+            .filter(|member| states[member].0 == UnitState::WouldPublish)
+            .collect();
+        let time_left = match job_time_left() {
+            Ok(time_left) => time_left,
+            Err(unreadable) => {
+                self.warn(unreadable);
+                None
             }
+        };
+        let mut deadline = Deadline::new(clock.now(), self.timeout, time_left);
+        for (position, &member) in missing.iter().enumerate() {
+            // An adapter that has published its last unit gives back what
+            // it holds now, not after the waits that follow.
+            let remaining: Vec<AdapterKind> = missing[position..]
+                .iter()
+                .map(|&member| self.released[member].adapter)
+                .collect();
+            self.finish_publishing(|kind| !remaining.contains(&kind));
+            let registry = states[&member].1.clone();
             let name = self.released[member].name.clone();
-            let blocker = self
-                .dependencies
-                .get(&name)
-                .and_then(|dependencies| dependencies.intersection(&unpublished).next())
-                .cloned();
+            let needed: Vec<usize> = unlisted
+                .iter()
+                .copied()
+                .filter(|&published| {
+                    self.dependencies.get(&name).is_some_and(|dependencies| {
+                        dependencies.contains(&self.released[published].name)
+                    })
+                })
+                .collect();
+            // A dependency that holds the unit back whatever the registries
+            // come to list: it was not published, its publication failed, or
+            // it is an earlier release that is unavailable.
+            let held_back = self.dependencies.get(&name).and_then(|dependencies| {
+                dependencies
+                    .intersection(&unpublished)
+                    .find(|&dependency| {
+                        !needed
+                            .iter()
+                            .any(|&published| self.released[published].name == *dependency)
+                    })
+                    .cloned()
+            });
+            // Waiting for the other dependencies would not get such a unit
+            // published.
+            if held_back.is_none()
+                && self.released[member]
+                    .adapter
+                    .adapter()
+                    .needs_listed_dependencies()
+            {
+                let listing = self.await_listed(clock, output, &needed, &[], deadline)?;
+                for published in listing.listed.keys() {
+                    let dependency = &self.released[*published].name;
+                    unlisted.retain(|unit| unit != published);
+                    unpublished.remove(dependency);
+                    overdue.remove(dependency);
+                }
+                // The last wait asks about these again: a later publication
+                // that succeeds moves its end.
+                for (&published, problem) in &listing.unlisted {
+                    let (what, _) =
+                        self.not_listed(published, &states, deadline, problem.as_deref());
+                    let dependency = self.released[published].name.clone();
+                    unpublished.insert(dependency.clone());
+                    overdue.insert(dependency, what);
+                }
+            }
+            let blocker = held_back.or_else(|| {
+                self.dependencies
+                    .get(&name)
+                    .and_then(|dependencies| dependencies.intersection(&unpublished).next())
+                    .cloned()
+            });
             if let Some(blocker) = blocker {
-                let reason = if self.unavailable.contains(&blocker) {
+                let reason = if let Some(earlier) = self.unavailable.get(&blocker) {
                     let dependency = self
                         .released
                         .iter()
@@ -734,13 +1051,54 @@ impl<'r> Run<'r> {
                         .with_context(|| {
                             format!("the unavailable unit {blocker} is not released")
                         })?;
-                    format!(
-                        "`{blocker}` {}, which it depends on, is missing from its registry; \
-                         retry this job once the pipeline of its release commit {} published it",
-                        dependency.version, dependency.release_commit
-                    )
+                    let label = format!("`{blocker}` {}", dependency.version);
+                    match earlier {
+                        Earlier::Missing => {
+                            let reason = format!(
+                                "{label}, which it depends on, is missing from its registry; \
+                                 retry this job once the pipeline of its release commit {} \
+                                 published it",
+                                dependency.release_commit
+                            );
+                            left.insert(
+                                member,
+                                Left::WaitsForEarlier {
+                                    dependency: label,
+                                    release_commit: dependency.release_commit.clone(),
+                                },
+                            );
+                            reason
+                        }
+                        Earlier::Unanswered(registry) => {
+                            let reason = format!(
+                                "{registry} could not say whether it holds {label}, which it \
+                                 depends on; run the job again"
+                            );
+                            left.insert(
+                                member,
+                                Left::EarlierUnanswered {
+                                    dependency: label,
+                                    registry: registry.clone(),
+                                },
+                            );
+                            reason
+                        }
+                    }
                 } else {
-                    format!("`{blocker}`, which it depends on, is not published")
+                    left.insert(member, Left::WaitsFor(blocker.clone()));
+                    match overdue.get(&blocker) {
+                        Some(not_listed) => {
+                            format!("it depends on `{blocker}`, and {not_listed}")
+                        }
+                        None => {
+                            said_unpublished.push((
+                                self.record.errors.len(),
+                                name.clone(),
+                                blocker.clone(),
+                            ));
+                            format!("`{blocker}`, which it depends on, is not published")
+                        }
+                    }
                 };
                 self.fail(
                     Severity::Trouble,
@@ -758,138 +1116,362 @@ impl<'r> Run<'r> {
                 ))?;
                 continue;
             }
-            let state = self.publish_unit(clock, output, member)?;
-            if state.0 != UnitState::Published {
+            if deadline.closed(clock.now()) {
+                self.fail(
+                    Severity::Trouble,
+                    format!(
+                        "`{name}` {} is not published, because the job's timeout is less than \
+                         five minutes away, which are left to the tags; run the job again, or \
+                         raise the job's timeout, the component's input `publish-timeout`",
+                        self.released[member].version
+                    ),
+                );
+                left.insert(member, Left::NoTime);
                 unpublished.insert(name);
+                states.insert(member, (UnitState::Blocked, registry, None));
+                continue;
+            }
+            let (mut state, failure) = self.publish_unit(output, member)?;
+            // The wait counts from a publication that succeeded: a failed
+            // one gives the registries nothing new to list.
+            let published = clock.now();
+            match failure {
+                None => {
+                    deadline.published(published);
+                    unlisted.push(member);
+                }
+                // A registry may hold a version although the command that
+                // published it failed, so the registry is asked.
+                Some(failure) => match self.ask_registries(&[member]).ok().and_then(first) {
+                    Some(Answer::Listed(registry)) => {
+                        deadline.published(published);
+                        self.warn(listed_despite(&failure, &registry));
+                        state = (UnitState::Published, Some(registry), state.2);
+                    }
+                    _ => {
+                        failed.push((member, self.record.errors.len(), failure));
+                        unpublished.insert(name);
+                    }
+                },
             }
             states.insert(member, state);
+        }
+        self.finish_publishing(|_| true);
+        // One wait for everything published: the registries list the
+        // versions while the others are published and awaited, and no
+        // publication, with the short-lived credentials it may need, waits
+        // for another's listing. It asks again about the units an earlier
+        // wait gave up on, and, without waiting for them, about those whose
+        // publication failed.
+        let asked_too: Vec<usize> = failed.iter().map(|(member, _, _)| *member).collect();
+        let listing = self.await_listed(clock, output, &unlisted, &asked_too, deadline)?;
+        for (error, name, blocker) in said_unpublished {
+            if listing
+                .listed
+                .keys()
+                .any(|&listed| self.released[listed].name == blocker)
+            {
+                self.record.errors[error] = format!(
+                    "`{name}` is not published, because `{blocker}`, which it depends on, was \
+                     not listed in time for it to be published in this run"
+                );
+            }
+        }
+        // The failures go where they happened among the errors, before
+        // those of the units that waited for the failed ones.
+        let mut earlier = 0;
+        for (member, position, failure) in failed {
+            match listing.listed.get(&member) {
+                Some(registry) => {
+                    self.warn(listed_despite(&failure, registry));
+                    let dist_tag = states.remove(&member).and_then(|state| state.2);
+                    states.insert(
+                        member,
+                        (UnitState::Published, Some(registry.clone()), dist_tag),
+                    );
+                }
+                None => {
+                    self.record.errors.insert(position + earlier, failure);
+                    self.severity = self.severity.max(Some(Severity::Trouble));
+                    earlier += 1;
+                    left.insert(member, Left::Failed);
+                }
+            }
+        }
+        for &member in &unlisted {
+            let Some(problem) = listing.unlisted.get(&member) else {
+                continue;
+            };
+            let (what, advice) = self.not_listed(member, &states, deadline, problem.as_deref());
+            let registry = states[&member].1.clone().unwrap_or_default();
+            left.insert(
+                member,
+                match problem {
+                    Some(_) => Left::Unanswered(registry),
+                    None => Left::Unlisted(registry),
+                },
+            );
+            if let Some(state) = states.get_mut(&member) {
+                state.0 = UnitState::Failed;
+            }
+            self.fail(Severity::Trouble, format!("{what}; {advice}"));
+        }
+        // A unit that held another back and is listed after all is released
+        // by this run: the other missed it, and does not wait for it.
+        for reason in left.values_mut() {
+            if let Left::WaitsFor(blocker) = reason
+                && states.iter().any(|(&member, state)| {
+                    self.released[member].name == *blocker && state.0 == UnitState::Published
+                })
+            {
+                *reason = Left::Missed(std::mem::take(blocker));
+            }
         }
         for (&member, (state, registry, dist_tag)) in &states {
             self.push_unit(member, registry.clone(), *state, dist_tag.clone());
         }
 
+        // A unit is released once its registry lists it, and a fixed group
+        // once it lists every member: whether this run published them or
+        // an earlier one, and whatever became of the units they depend on,
+        // which decide the order of publication and nothing else.
+        let mut lacking = Vec::new();
+        let mut untagged = Vec::new();
+        let mut waits_for_earlier = false;
         for &owner in &open {
-            let complete = self.owners[owner].members.iter().all(|member| {
-                matches!(
-                    states[member].0,
-                    UnitState::Published | UnitState::Present | UnitState::WouldPublish
-                )
-            });
-            if !complete {
-                let tag = self.owners[owner].tag.clone();
-                output.say(&format!(
-                    "`{tag}` is not created, because not every unit of it is published."
-                ))?;
-                self.record.tags.push(TagRecord {
-                    tag,
-                    commit: self.head.clone(),
-                    units: self.member_names(owner),
-                    state: TagState::Incomplete,
-                });
+            let missing: Vec<usize> = self.owners[owner]
+                .members
+                .iter()
+                .copied()
+                .filter(|member| {
+                    !matches!(
+                        states[member].0,
+                        UnitState::Published | UnitState::Present | UnitState::WouldPublish
+                    )
+                })
+                .collect();
+            if missing.is_empty() {
+                if let Err(err) = self.tag(forge, output, owner, &notes[&owner], &uploads) {
+                    self.fail(Severity::Trouble, format!("{err:#}"));
+                }
                 continue;
             }
-            if let Err(err) = self.tag(forge, output, owner, &notes[&owner], &uploads) {
-                self.fail(Severity::Trouble, format!("{err:#}"));
+            let tag = self.owners[owner].tag.clone();
+            output.say(&format!(
+                "`{tag}` is not created, because not every unit of it is in its registry."
+            ))?;
+            for member in missing {
+                let unit = &self.released[member];
+                let label = format!("`{}` {}", unit.name, unit.version);
+                let reason = left.get(&member);
+                waits_for_earlier |= matches!(reason, Some(Left::WaitsForEarlier { .. }));
+                lacking.push(match reason {
+                    Some(reason) => reason.describe(&label),
+                    None => format!("{label} is not in its registry"),
+                });
             }
+            untagged.push(format!("`{tag}`"));
+            self.record.tags.push(TagRecord {
+                tag,
+                commit: self.head.clone(),
+                units: self.member_names(owner),
+                state: TagState::Incomplete,
+            });
+        }
+        if !lacking.is_empty() {
+            let advice = if waits_for_earlier {
+                "once the pipelines of those release commits published the earlier releases, run \
+                 the job again, which publishes only what is still missing and creates these tags \
+                 and releases"
+            } else {
+                "run the job again, which publishes only what is still missing and creates these \
+                 tags and releases"
+            };
+            self.fail(
+                Severity::Trouble,
+                format!(
+                    "the release of this commit is incomplete, and {} got no tag and no release: \
+                     {}; {advice}",
+                    untagged.join(", "),
+                    lacking.join("; ")
+                ),
+            );
         }
         Ok(())
     }
 
-    /// Publishes one unit and waits for its registry to list it.
+    /// Publishes one unit, without waiting for its registry to list it;
+    /// its state, and the failure where the publication failed, which the
+    /// caller reports once the registry was asked.
     fn publish_unit(
         &mut self,
-        clock: &dyn Clock,
         output: &Output,
         member: usize,
-    ) -> Result<(UnitState, Option<String>, Option<String>)> {
+    ) -> Result<(UnitFate, Option<String>)> {
         let work = self.work_dir()?;
         let unit = &self.released[member];
         let label = format!("`{}` {}", unit.name, unit.version);
-        let adapter = unit.adapter.adapter();
-        let query = VersionQuery {
-            unit: self.unit_ref(unit),
-            version: unit.version.clone(),
-        };
-        let published = match adapter.publish(&PublishRequest {
+        let published = match unit.adapter.adapter().publish(&PublishRequest {
             root: self.repo.git.root().to_path_buf(),
             units: self.unit_refs(unit.adapter),
-            package: query.clone(),
+            package: VersionQuery {
+                unit: self.unit_ref(unit),
+                version: unit.version.clone(),
+            },
             released: self.versions.clone(),
-            work: work.clone(),
+            work,
         }) {
             Ok(published) => published,
             Err(err) => {
-                self.fail(Severity::Trouble, format!("cannot publish {label}: {err}"));
-                return Ok((UnitState::Failed, None, None));
+                return Ok((
+                    (UnitState::Failed, None, None),
+                    Some(format!("cannot publish {label}: {err}")),
+                ));
             }
         };
-        let registry = Some(published.registry.clone());
-        let dist_tag = published.dist_tag.clone();
-        let failed = |run: &mut Self, message: String| {
-            run.fail(Severity::Trouble, message);
-            Ok((UnitState::Failed, registry.clone(), dist_tag.clone()))
-        };
-        match &published.outcome {
-            PublishOutcome::Published => {}
+        let registry = published.registry;
+        let mut failure = None;
+        let state = match published.outcome {
+            PublishOutcome::Published => {
+                let under = published
+                    .dist_tag
+                    .as_ref()
+                    .map(|tag| format!(" under the distribution tag `{tag}`"))
+                    .unwrap_or_default();
+                output.say(&format!("Published {label} to {registry}{under}."))?;
+                UnitState::Published
+            }
             PublishOutcome::AlreadyPresent { message } => {
                 output.say(&format!(
-                    "{} answers that it holds {label} already: {message}",
-                    published.registry
+                    "{registry} answers that it holds {label} already: {message}"
                 ))?;
+                UnitState::Present
             }
             PublishOutcome::Failed { message } => {
-                return failed(
-                    self,
-                    format!(
-                        "cannot publish {label} to {}: {message}",
-                        published.registry
-                    ),
-                );
+                failure = Some(format!("cannot publish {label} to {registry}: {message}"));
+                UnitState::Failed
             }
-        }
-        let request = PublishedRequest {
-            root: self.repo.git.root().to_path_buf(),
-            units: self.unit_refs(unit.adapter),
-            queries: vec![query.clone()],
-            released: self.versions.clone(),
-            work: Some(work.clone()),
         };
-        let (listed, problem) = wait_listed(clock, self.timeout, || {
-            let answers = adapter.published(&request).map_err(|err| err.to_string())?;
-            let answer = answers.units.into_iter().next().ok_or("no answer")?;
-            match answer.problem {
-                Some(problem) => Err(problem),
-                None => Ok(answer.published),
+        Ok(((state, Some(registry), published.dist_tag), failure))
+    }
+
+    /// Asks the registries about `awaited` and `asked_too` together, until
+    /// they list every one of `awaited`, which this run published, or until
+    /// `deadline`; the units of `asked_too` are asked about as often, and
+    /// waited for no longer.
+    fn await_listed(
+        &mut self,
+        clock: &dyn Clock,
+        output: &Output,
+        awaited: &[usize],
+        asked_too: &[usize],
+        deadline: Deadline,
+    ) -> Result<Listing> {
+        let mut listing = Listing::default();
+        if awaited.is_empty() && asked_too.is_empty() {
+            return Ok(listing);
+        }
+        let label = |unit: &Released| format!("`{}` {}", unit.name, unit.version);
+        let mut waiting = awaited.to_vec();
+        let mut others = asked_too.to_vec();
+        let mut problems: BTreeMap<usize, String> = BTreeMap::new();
+        let mut said = Ok(());
+        let mut asked = false;
+        let time = deadline.at().saturating_sub(clock.now());
+        let (_, unanswered) = wait_listed(clock, deadline.at(), || {
+            // A failed question about the units that are not waited for
+            // does not prolong the wait.
+            for (members, awaited) in [(&mut others, false), (&mut waiting, true)] {
+                let answers = match self.ask_registries(members) {
+                    Ok(answers) => answers,
+                    Err(err) if awaited => return Err(format!("{err:#}")),
+                    Err(err) => {
+                        for &member in members.iter() {
+                            problems.insert(member, format!("{err:#}"));
+                        }
+                        continue;
+                    }
+                };
+                let mut still = Vec::new();
+                for (member, answer) in members.iter().copied().zip(answers) {
+                    problems.remove(&member);
+                    match answer {
+                        Answer::Listed(registry) => {
+                            listing.listed.insert(member, registry);
+                            continue;
+                        }
+                        Answer::Unlisted(_) => {}
+                        Answer::Unknown(_, problem) | Answer::Unbuilt(_, problem) => {
+                            problems.insert(member, problem);
+                        }
+                    }
+                    still.push(member);
+                }
+                *members = still;
             }
+            if !asked && !waiting.is_empty() && !time.is_zero() {
+                let names: Vec<String> = waiting
+                    .iter()
+                    .map(|&member| label(&self.released[member]))
+                    .collect();
+                said = output.say(&format!(
+                    "Waiting for at most {} seconds until the registries list {}.",
+                    time.as_secs().max(1),
+                    names.join(", ")
+                ));
+            }
+            asked = true;
+            Ok(waiting.is_empty())
         });
-        if !listed {
-            let mut message = format!(
-                "{} does not list {label} {} seconds after publishing it",
-                published.registry,
-                self.timeout.as_secs()
-            );
-            if let Some(problem) = problem {
-                message.push_str(&format!("; its last answer: {problem}"));
-            }
-            message.push_str(
-                "; retry the job once the registry lists it, or raise `publish.registry-timeout`",
-            );
-            return failed(self, message);
+        said?;
+        for member in waiting {
+            let problem = problems.remove(&member).or_else(|| unanswered.clone());
+            listing.unlisted.insert(member, problem);
         }
-        let state = if published.outcome == PublishOutcome::Published {
-            let under = dist_tag
-                .as_ref()
-                .map(|tag| format!(" under the distribution tag `{tag}`"))
-                .unwrap_or_default();
-            output.say(&format!(
-                "Published {label} to {}{under}.",
-                published.registry
-            ))?;
-            UnitState::Published
+        for member in others {
+            listing.unlisted.insert(member, problems.remove(&member));
+        }
+        Ok(listing)
+    }
+
+    /// What is true of a published unit that its registry does not list
+    /// when a wait ends at `deadline`, with the registry's last `problem`,
+    /// and what to do about it.
+    fn not_listed(
+        &self,
+        member: usize,
+        states: &BTreeMap<usize, UnitFate>,
+        deadline: Deadline,
+        problem: Option<&str>,
+    ) -> (String, &'static str) {
+        let unit = &self.released[member];
+        let label = format!("`{}` {}", unit.name, unit.version);
+        let registry = states
+            .get(&member)
+            .and_then(|state| state.1.as_deref())
+            .unwrap_or("its registry");
+        let when = if deadline.for_job() {
+            "five minutes before the job's timeout, where the wait ends to leave time for the tags"
+                .to_string()
         } else {
-            UnitState::Present
+            format!(
+                "{} seconds after this run's last successful publication",
+                deadline.timeout.as_secs()
+            )
         };
-        Ok((state, registry, dist_tag))
+        let what = match problem {
+            Some(problem) => {
+                format!("{registry} could not say whether it lists {label} {when}: {problem}")
+            }
+            None => format!("{registry} does not list {label} {when}"),
+        };
+        let advice = if deadline.for_job() {
+            "run the job again once the registry lists it, or raise the job's timeout, the \
+             component's input `publish-timeout`"
+        } else {
+            "run the job again once the registry lists it, or raise `publish.registry-timeout`"
+        };
+        (what, advice)
     }
 
     /// Uploads the owner's missing assets and creates its tag and release.
@@ -1069,6 +1651,9 @@ impl<'r> Run<'r> {
             })?;
             for (member, publication) in asked.into_iter().zip(publications.units) {
                 let answer = match publication.problem {
+                    Some(problem) if publication.unbuilt => {
+                        Answer::Unbuilt(publication.registry, problem)
+                    }
                     Some(problem) => Answer::Unknown(publication.registry, problem),
                     None if publication.published => Answer::Listed(publication.registry),
                     None => Answer::Unlisted(publication.registry),
@@ -1381,7 +1966,113 @@ impl GroupGrants {
 enum Answer {
     Listed(String),
     Unlisted(String),
+    /// The registry could not say, with its problem.
     Unknown(String, String),
+    /// The registry was not asked, because the unit's release build, which
+    /// tells the files to ask for, failed, with the failure.
+    Unbuilt(String, String),
+}
+
+/// Why the earlier release of a unit holds back the units that depend on
+/// it.
+enum Earlier {
+    /// Its registry lacks it.
+    Missing,
+    /// The registry named could not say whether it holds it.
+    Unanswered(String),
+}
+
+fn first(mut answers: Vec<Answer>) -> Option<Answer> {
+    answers.pop()
+}
+
+/// A unit's state in a run, its registry and its npm distribution tag.
+type UnitFate = (UnitState, Option<String>, Option<String>);
+
+/// The registries' answers when a wait ended.
+#[derive(Default)]
+struct Listing {
+    /// The units that are listed, each with its registry.
+    listed: BTreeMap<usize, String>,
+    /// The units that are not, each with its registry's problem where it
+    /// could not answer.
+    unlisted: BTreeMap<usize, Option<String>>,
+}
+
+/// The warning for a unit whose publication failed with `failure` and that
+/// `registry` lists all the same.
+fn listed_despite(failure: &str, registry: &str) -> String {
+    format!("{failure}; {registry} lists the version all the same, so it is released")
+}
+
+/// Why a unit of the pipeline's commit is not in its registry when the run
+/// tags.
+enum Left {
+    /// It was published, and the registry named did not list it when the
+    /// wait ended.
+    Unlisted(String),
+    /// It was published, and the registry named could not say whether it
+    /// lists it.
+    Unanswered(String),
+    /// Its publication failed.
+    Failed,
+    /// It was not published, because the unit named, of the same commit, was
+    /// not published or not listed in time, and is not listed now either.
+    WaitsFor(String),
+    /// It was not published, because the unit named, of the same commit,
+    /// which this run releases, was listed only after its turn.
+    Missed(String),
+    /// It was not published, because the registry of an earlier release it
+    /// depends on lacks that release.
+    WaitsForEarlier {
+        dependency: String,
+        release_commit: String,
+    },
+    /// It was not published, because the registry named could not say
+    /// whether it holds an earlier release it depends on.
+    EarlierUnanswered {
+        dependency: String,
+        registry: String,
+    },
+    /// The job's timeout left no time to publish it.
+    NoTime,
+}
+
+impl Left {
+    /// What is true of the unit `label`.
+    fn describe(&self, label: &str) -> String {
+        match self {
+            Left::Unlisted(registry) => format!("{registry} does not list {label}"),
+            Left::Unanswered(registry) => {
+                format!("{registry} could not say whether it lists {label}")
+            }
+            Left::Failed => format!("{label} could not be published"),
+            Left::WaitsFor(blocker) => {
+                format!("{label} was not published, as it waits for `{blocker}`")
+            }
+            Left::Missed(blocker) => format!(
+                "{label} was not published, as `{blocker}` was not listed in time for it to be \
+                 published in this run"
+            ),
+            Left::EarlierUnanswered {
+                dependency,
+                registry,
+            } => format!(
+                "{label} was not published, as {registry} could not say whether it holds the \
+                 earlier release {dependency}"
+            ),
+            Left::WaitsForEarlier {
+                dependency,
+                release_commit,
+            } => format!(
+                "{label} was not published, as it waits for the earlier release {dependency}, \
+                 which only the pipeline of its release commit {release_commit} publishes"
+            ),
+            Left::NoTime => format!(
+                "{label} was not published, as the job's timeout was less than five minutes away"
+            ),
+        }
+    }
 }
 
 fn describe(owner: &Owner) -> String {
@@ -1482,7 +2173,8 @@ mod tests {
     fn waits_until_the_registry_lists_the_version() {
         let clock = clock();
         let mut asked = 0;
-        let (listed, problem) = wait_listed(&clock, Duration::from_secs(60), || {
+        let deadline = clock.now() + Duration::from_secs(60);
+        let (listed, problem) = wait_listed(&clock, deadline, || {
             asked += 1;
             match asked {
                 1 => Ok(false),
@@ -1500,7 +2192,8 @@ mod tests {
     fn gives_up_after_the_timeout() {
         let clock = clock();
         let mut asked = 0;
-        let (listed, problem) = wait_listed(&clock, Duration::from_secs(12), || {
+        let deadline = clock.now() + Duration::from_secs(12);
+        let (listed, problem) = wait_listed(&clock, deadline, || {
             asked += 1;
             Err("not yet".to_string())
         });
@@ -1514,9 +2207,127 @@ mod tests {
     #[test]
     fn listed_at_once_needs_no_wait() {
         let clock = clock();
-        let (listed, _) = wait_listed(&clock, Duration::from_secs(1), || Ok(true));
+        let deadline = clock.now() + Duration::from_secs(1);
+        let (listed, _) = wait_listed(&clock, deadline, || Ok(true));
         assert!(listed);
         assert_eq!(clock.sleeps.get(), 0);
+    }
+
+    #[test]
+    fn wait_counts_from_the_latest_publication() {
+        let clock = clock();
+        let timeout = Duration::from_secs(12);
+        let mut deadline = Deadline::new(clock.now(), timeout, None);
+        assert_eq!(deadline.at(), Duration::from_secs(112));
+        // A publication ends when a wait counted from the start would be
+        // over: its unit is waited for as long as the first, not asked once.
+        clock.now.set(Duration::from_secs(130));
+        deadline.published(clock.now());
+        assert_eq!(deadline.at(), Duration::from_secs(142));
+        assert!(!deadline.for_job() && !deadline.closed(clock.now()));
+        let mut asked = 0;
+        let (listed, _) = wait_listed(&clock, deadline.at(), || {
+            asked += 1;
+            Ok(asked == 3)
+        });
+        assert!(listed);
+        assert_eq!(clock.now.get(), Duration::from_secs(140));
+        // A later wait without a publication between has what is left.
+        let (listed, _) = wait_listed(&clock, deadline.at(), || Ok(false));
+        assert!(!listed);
+        assert_eq!(clock.now.get(), Duration::from_secs(142));
+    }
+
+    #[test]
+    fn job_s_timeout_bounds_the_waits_and_the_publications() {
+        let start = Duration::from_secs(100);
+        let timeout = Duration::from_secs(1800);
+        let within = Deadline::new(start, timeout, Some(Duration::from_secs(3000)));
+        assert_eq!((within.at(), within.for_job()), (start + timeout, false));
+        // With 1000 seconds of the job left, 700 are for the waits.
+        let limit = start + Duration::from_secs(700);
+        let mut cut = Deadline::new(start, timeout, Some(Duration::from_secs(1000)));
+        assert_eq!((cut.at(), cut.for_job()), (limit, true));
+        // A later publication does not move the limit, and none begins
+        // once it has passed.
+        cut.published(start + Duration::from_secs(600));
+        assert_eq!((cut.at(), cut.for_job()), (limit, true));
+        assert!(!cut.closed(limit - Duration::from_secs(1)));
+        assert!(cut.closed(limit));
+        let none = Deadline::new(start, timeout, Some(Duration::from_secs(60)));
+        assert_eq!((none.at(), none.for_job()), (start, true));
+        assert!(none.closed(start));
+        assert!(!Deadline::new(start, timeout, None).closed(start + timeout * 2));
+    }
+
+    #[test]
+    fn job_start_as_gitlab_writes_it() {
+        assert_eq!(unix_time("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(unix_time("2022-01-31T16:47:55Z"), Some(1_643_647_675));
+        assert_eq!(unix_time("2024-02-29T23:59:59Z"), Some(1_709_251_199));
+        assert_eq!(unix_time("2024-03-01T00:00:00Z"), Some(1_709_251_200));
+        assert_eq!(unix_time("2000-12-31T12:00:00Z"), Some(978_264_000));
+        // An instance in another time zone writes its offset.
+        for text in [
+            "2022-01-31T17:47:55+01:00",
+            "2022-01-31T16:47:55+00:00",
+            "2022-01-31T11:17:55-05:30",
+            "2022-02-01T02:32:55+09:45",
+        ] {
+            assert_eq!(unix_time(text), Some(1_643_647_675), "{text}");
+        }
+        for text in [
+            "",
+            "2022-01-31",
+            "2022-01-31T16:47:55",
+            "2022-01-31T16:47:55+0100",
+            "2022-01-31T16:47:55+24:00",
+            "1970-01-01T00:00:00+01:00",
+            "2022-13-01T00:00:00Z",
+        ] {
+            assert_eq!(unix_time(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn job_s_time_left_or_why_it_is_unknown() {
+        let now = 1_643_647_675 + 600;
+        let left = |started, timeout| time_left(started, timeout, now);
+        assert_eq!(
+            left(Some("2022-01-31T16:47:55Z"), Some("3600")),
+            Ok(Some(Duration::from_secs(3000)))
+        );
+        assert_eq!(
+            left(Some("2022-01-31T16:47:55Z"), Some("60")),
+            Ok(Some(Duration::ZERO))
+        );
+        // Outside a job nothing limits the run, and nothing is said.
+        assert_eq!(left(None, None), Ok(None));
+        for (started, timeout, named) in [
+            (
+                Some("yesterday"),
+                Some("3600"),
+                "`CI_JOB_STARTED_AT` is `yesterday`",
+            ),
+            (
+                Some("2022-01-31T16:47:55Z"),
+                Some("1h"),
+                "`CI_JOB_TIMEOUT` is `1h`",
+            ),
+            (
+                Some("2022-01-31T16:47:55Z"),
+                None,
+                "without `CI_JOB_TIMEOUT`",
+            ),
+            (None, Some("3600"), "without `CI_JOB_STARTED_AT`"),
+        ] {
+            let warning = left(started, timeout).unwrap_err();
+            assert!(warning.contains(named), "{warning}");
+            assert!(
+                warning.contains("the job's timeout does not limit this run"),
+                "{warning}"
+            );
+        }
     }
 
     #[test]

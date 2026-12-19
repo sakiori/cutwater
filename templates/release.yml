@@ -47,6 +47,17 @@ spec:
         The runner tags of `cutwater-publish`, in place of the pipeline's default
         tags; none runs it untagged. npm's trusted publishing works only on
         GitLab.com's shared runners, such as `saas-linux-small-amd64`.
+    publish-timeout:
+      default: 1h
+      regex: ^[^"\s]+( [^"\s]+)*$
+      description: >-
+        The timeout of `cutwater-publish`, which is also the lifetime of its ID
+        tokens: GitLab gives a job's ID tokens the job's timeout, and 5 minutes
+        when the job sets none. It must exceed the time the job takes until its
+        last publication, `publish.registry-timeout` in .cutwater/config.toml
+        and five minutes for the tags; in its last five minutes
+        `cutwater publish` ends its wait for the registries and begins no
+        publication.
     environment:
       default: cutwater-publish
       regex: ^[^"\s]+$
@@ -72,10 +83,9 @@ spec:
       options: [token, trusted-publishing]
       description: >-
         How cargo authenticates to crates.io in `cutwater-publish`: `token`, from
-        CARGO_REGISTRY_TOKEN, or `trusted-publishing`, with a token that the job's
-        ID token is exchanged for when the commit releases a Cargo unit, and that
-        is revoked after the job's publication, or in `after_script` when the job
-        is canceled.
+        CARGO_REGISTRY_TOKEN, or `trusted-publishing`, with the job's ID token for
+        crates.io, which `cutwater publish` exchanges for a crates.io token before
+        it publishes the first crate, and revokes once it published the last.
     download-url:
       default: https://gitlab.com/api/v4/projects/sakiori-oss%2Fcutwater/packages/generic/cutwater
       regex: ^https?://[^'\s]+$
@@ -250,89 +260,11 @@ spec:
         echo "installed $cutwater_reported for $cutwater_install_target, signed by cutwater's release pipeline"
       }
 
-      # <crates.io tokens url> <command>...: runs the command with
-      # CARGO_REGISTRY_TOKEN set to a crates.io token exchanged for the job's ID
-      # token, then revokes the token. Neither token reaches the log or the
-      # command line of a process. The authorization lies where after_script,
-      # which runs in a shell of its own, finds it to revoke a token that a
-      # canceled job left.
-      cutwater_with_crates_io_token() {
-        cutwater_tokens=$1
-        shift
-        cutwater_agent="User-Agent: cutwater-ci-component (https://gitlab.com/sakiori-oss/cutwater)"
-        case "${CRATES_IO_ID_TOKEN:-}" in
-          '') echo "CRATES_IO_ID_TOKEN is not set, but crates.io's trusted publishing exchanges it for a token" >&2; return 1 ;;
-          *[!A-Za-z0-9._-]*) echo "CRATES_IO_ID_TOKEN is not a GitLab ID token" >&2; return 1 ;;
-        esac
-        cutwater_secrets="${TMPDIR:-/tmp}/cutwater-crates-io-${CI_JOB_ID:-local}"
-        rm -rf "$cutwater_secrets"
-        (umask 077 && mkdir "$cutwater_secrets") || return 1
-        cutwater_status=$(printf '{"jwt":"%s"}' "$CRATES_IO_ID_TOKEN" |
-          curl --silent --show-error --request POST --header 'Content-Type: application/json' \
-            --header "$cutwater_agent" --data-binary @- --output "$cutwater_secrets/response" \
-            --write-out '%{http_code}' "$cutwater_tokens") || cutwater_status=failed
-        case "$cutwater_status" in
-          2??) ;;
-          failed)
-            rm -rf "$cutwater_secrets"
-            echo "cannot reach $cutwater_tokens to exchange the job's ID token" >&2
-            return 1
-            ;;
-          *)
-            echo "crates.io did not exchange the job's ID token (HTTP $cutwater_status): $(head -c 2000 "$cutwater_secrets/response" 2>/dev/null)" >&2
-            rm -rf "$cutwater_secrets"
-            return 1
-            ;;
-        esac
-        cutwater_token=$(sed -n 's/^.*"token"[[:space:]]*:[[:space:]]*"\([A-Za-z0-9_-]\{1,\}\)".*$/\1/p' "$cutwater_secrets/response")
-        rm -f "$cutwater_secrets/response"
-        if [ -z "$cutwater_token" ]; then
-          rm -rf "$cutwater_secrets"
-          echo "crates.io answered the exchange without a token" >&2
-          return 1
-        fi
-        printf 'Authorization: Bearer %s\n' "$cutwater_token" > "$cutwater_secrets/authorization"
-        echo "exchanged the job's ID token for a crates.io token"
-        if CARGO_REGISTRY_TOKEN=$cutwater_token "$@"; then cutwater_result=0; else cutwater_result=$?; fi
-        cutwater_token=
-        cutwater_status=$(curl --silent --show-error --request DELETE \
-          --header @"$cutwater_secrets/authorization" --header "$cutwater_agent" \
-          --output /dev/null --write-out '%{http_code}' "$cutwater_tokens") || cutwater_status=failed
-        rm -rf "$cutwater_secrets"
-        case "$cutwater_status" in
-          2??) echo "revoked the crates.io token" ;;
-          *) echo "warning: crates.io did not revoke the token (HTTP $cutwater_status); it expires 30 minutes after the exchange" >&2 ;;
-        esac
-        return "$cutwater_result"
-      }
-
-      # <crates.io auth> <crates.io tokens url>: `cutwater publish`, whose record
-      # becomes cutwater-publish.json once it ends, so that no package takes
-      # the file in while it runs. A CARGO_REGISTRY_TOKEN, as a crate's first
-      # publication needs, takes the place of trusted publishing, and a commit
-      # that releases no Cargo unit exchanges no token, so that a crates.io
-      # outage cannot fail a pipeline that publishes no crate.
+      # `cutwater publish`, whose record becomes cutwater-publish.json once it
+      # ends, so that no package takes the file in while it runs.
       cutwater_publish() {
         cutwater_record="$CUTWATER_HOME/publish.json"
-        cutwater_auth=$1
-        if [ "$cutwater_auth" = trusted-publishing ] && [ -n "${CARGO_REGISTRY_TOKEN:-}" ]; then
-          echo "warning: CARGO_REGISTRY_TOKEN is set, so cargo publishes with it instead of crates.io's trusted publishing; delete the variable once crates.io trusts this project's pipeline" >&2
-          cutwater_auth=token
-        fi
-        if [ "$cutwater_auth" = trusted-publishing ]; then
-          cutwater_released=$(cutwater released) || return 1
-          if ! printf '%s\n' "$cutwater_released" | awk '$3 == "cargo" { found = 1 } END { exit !found }'; then
-            echo "this commit releases no Cargo unit, so the job exchanges no crates.io token"
-            cutwater_auth=token
-          fi
-        fi
-        if [ "$cutwater_auth" = trusted-publishing ]; then
-          if cutwater_with_crates_io_token "$2" cutwater publish --json > "$cutwater_record"; then
-            cutwater_result=0
-          else
-            cutwater_result=$?
-          fi
-        elif cutwater publish --json > "$cutwater_record"; then
+        if cutwater publish --json > "$cutwater_record"; then
           cutwater_result=0
         else
           cutwater_result=$?
@@ -401,18 +333,17 @@ cutwater-publish:
     - .cutwater-crates-io-$[[ inputs.crates-io-auth ]]
   stage: $[[ inputs.publish-stage ]]
   tags: $[[ inputs.publish-tags ]]
+  timeout: $[[ inputs.publish-timeout ]]
   interruptible: false
   resource_group: cutwater-publish
   environment:
     name: $[[ inputs.environment ]]
     action: prepare
-  variables:
-    CUTWATER_CRATES_IO_TOKENS: https://crates.io/api/v1/trusted_publishing/tokens
   rules:
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
   script:
     - $[[ inputs.prepare ]]
-    - cutwater_publish '$[[ inputs.crates-io-auth ]]' "$CUTWATER_CRATES_IO_TOKENS"
+    - cutwater_publish
   artifacts:
     when: always
     paths:
@@ -436,19 +367,3 @@ cutwater-publish:
   id_tokens:
     CRATES_IO_ID_TOKEN:
       aud: crates.io
-  # A job canceled while it held the exchanged token revokes it here; the
-  # token expires 30 minutes after the exchange in any case.
-  after_script:
-    - |
-      cutwater_secrets="${TMPDIR:-/tmp}/cutwater-crates-io-${CI_JOB_ID:-local}"
-      if [ -f "$cutwater_secrets/authorization" ]; then
-        cutwater_status=$(curl --silent --show-error --request DELETE \
-          --header @"$cutwater_secrets/authorization" \
-          --header "User-Agent: cutwater-ci-component (https://gitlab.com/sakiori-oss/cutwater)" \
-          --output /dev/null --write-out '%{http_code}' "$CUTWATER_CRATES_IO_TOKENS") || cutwater_status=failed
-        case "$cutwater_status" in
-          2??) echo "revoked the crates.io token that the job left" ;;
-          *) echo "warning: crates.io did not revoke the token the job left (HTTP $cutwater_status); it expires 30 minutes after the exchange" >&2 ;;
-        esac
-      fi
-      rm -rf "$cutwater_secrets"

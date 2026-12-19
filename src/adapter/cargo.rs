@@ -15,8 +15,8 @@ use super::{
     Edge, EdgeKind, FileWrite, InspectRequest, Inspection, Location, LockfileRequest, Lockfiles,
     PLAIN_OUTPUT, PackageProblem, PrepareRequest, Prepared, Publication, Publications,
     PublishOutcome, PublishRequest, Published, PublishedRequest, Tools, ToolsRequest, UnitRef,
-    UnitVersion, VersionQuery, WriteRequest, Writes, join, nearest_lockfiles, resolve_dir,
-    run_tool,
+    UnitVersion, VersionQuery, WriteRequest, Writes, id_token_expiry, join, nearest_lockfiles,
+    resolve_dir, run_tool,
 };
 
 pub struct Cargo;
@@ -327,6 +327,7 @@ impl Adapter for Cargo {
                 published: false,
                 highest: None,
                 problem: None,
+                unbuilt: false,
             };
             match info(&format!("{name}@{}", query.version))? {
                 Answer::Listed(_) => answer.published = true,
@@ -475,6 +476,18 @@ impl Adapter for Cargo {
         if let Some(registry) = &registry {
             command.args(["--registry", registry]);
         }
+        // crates.io under its own name is the default registry, and cargo
+        // takes the same token for both.
+        let crates_io = registry.as_deref().is_none_or(|name| name == "crates-io");
+        if crates_io {
+            match crates_io::token() {
+                Ok(Some(token)) => {
+                    command.env("CARGO_REGISTRY_TOKEN", token);
+                }
+                Ok(None) => {}
+                Err(message) => return Ok(published(PublishOutcome::Failed { message })),
+            }
+        }
         let output = run_tool(&mut command, "cargo", &file, "publishing it")?;
         Ok(published(if output.status.success() {
             PublishOutcome::Published
@@ -483,11 +496,357 @@ impl Adapter for Cargo {
             if already_published(&message) {
                 PublishOutcome::AlreadyPresent { message }
             } else {
+                // crates.io answers an expired token only with a refusal.
+                let expiry = crates_io
+                    .then(crates_io::expiry)
+                    .flatten()
+                    .map(|expiry| format!("{expiry}; "))
+                    .unwrap_or_default();
                 PublishOutcome::Failed {
-                    message: format!("`cargo publish` failed: {message}"),
+                    message: format!("{expiry}`cargo publish` failed: {message}"),
                 }
             }
         }))
+    }
+
+    fn needs_listed_dependencies(&self) -> bool {
+        true
+    }
+
+    fn finish_publishing(&self) -> Vec<String> {
+        crates_io::revoke().into_iter().collect()
+    }
+}
+
+/// crates.io's trusted publishing: the job's ID token, `CRATES_IO_ID_TOKEN`,
+/// is exchanged for a crates.io token that publishes the crates of the run
+/// and is revoked after the last of them. crates.io exchanges an ID token
+/// once and its token lives 30 minutes, so the exchange waits for the first
+/// crate that is published, and the run keeps the token until [`revoke`].
+mod crates_io {
+    use std::sync::{Mutex, MutexGuard, PoisonError};
+    use std::time::{Duration, Instant};
+
+    use super::super::CRATES_IO_ID_TOKEN as ID_TOKEN;
+    use super::id_token_expiry;
+
+    /// The variable that names another endpoint than crates.io's.
+    const ENDPOINT: &str = "CUTWATER_CRATES_IO_TOKENS";
+    const CRATES_IO: &str = "https://crates.io/api/v1/trusted_publishing/tokens";
+    const USER_AGENT: &str = concat!(
+        "cutwater/",
+        env!("CARGO_PKG_VERSION"),
+        " (https://gitlab.com/sakiori-oss/cutwater)"
+    );
+    /// How long crates.io accepts a token it exchanged.
+    const LIFETIME: Duration = Duration::from_secs(30 * 60);
+
+    /// What the run knows of its crates.io token.
+    #[derive(Debug)]
+    pub(super) enum Session {
+        /// No crate was published yet.
+        Unasked,
+        /// `CARGO_REGISTRY_TOKEN` is set, so cargo takes that.
+        RegistryToken,
+        Exchanged {
+            token: String,
+            at: Instant,
+        },
+        /// The exchange failed, for this reason. crates.io may have spent
+        /// the ID token all the same, so it is not tried again.
+        Refused(String),
+        /// The token was revoked, or expired and needs no revocation.
+        Ended,
+    }
+
+    impl Session {
+        /// The token for the next `cargo publish`, exchanged by `exchange`
+        /// when it is the first; `None` with a `CARGO_REGISTRY_TOKEN`,
+        /// which `registry_token` warns of once.
+        pub(super) fn token(
+            &mut self,
+            now: Instant,
+            registry_token: impl FnOnce() -> bool,
+            exchange: impl FnOnce() -> Result<String, String>,
+        ) -> Result<Option<String>, String> {
+            if matches!(self, Session::Unasked) {
+                *self = if registry_token() {
+                    Session::RegistryToken
+                } else {
+                    match exchange() {
+                        Ok(token) => Session::Exchanged { token, at: now },
+                        Err(reason) => Session::Refused(reason),
+                    }
+                };
+            }
+            if let Some(expiry) = self.expiry(now) {
+                return Err(expiry);
+            }
+            match self {
+                Session::RegistryToken => Ok(None),
+                Session::Exchanged { token, .. } => Ok(Some(token.clone())),
+                Session::Refused(reason) => Err(reason.clone()),
+                Session::Unasked | Session::Ended => Err(
+                    "this run gave back its crates.io token, and crates.io exchanges a job's ID \
+                     token once"
+                        .to_string(),
+                ),
+            }
+        }
+
+        /// Why crates.io refuses the run's token, once it has outlived its
+        /// lifetime.
+        pub(super) fn expiry(&self, now: Instant) -> Option<String> {
+            let Session::Exchanged { at, .. } = self else {
+                return None;
+            };
+            let age = now.saturating_duration_since(*at);
+            (age >= LIFETIME).then(|| {
+                format!(
+                    "the crates.io token that this run exchanged for the job's ID token expired \
+                     {} seconds ago: it lives {} minutes, and crates.io exchanges an ID token \
+                     once, so this run publishes no further crate; run the job again, which \
+                     publishes what is still missing",
+                    (age - LIFETIME).as_secs(),
+                    LIFETIME.as_secs() / 60
+                )
+            })
+        }
+
+        /// Ends the session; the token to revoke, unless it has expired.
+        pub(super) fn end(&mut self, now: Instant) -> Option<String> {
+            let expired = self.expiry(now).is_some();
+            match std::mem::replace(self, Session::Ended) {
+                Session::Exchanged { token, .. } if !expired => Some(token),
+                // A run that published no crate may still do so.
+                Session::Unasked => {
+                    *self = Session::Unasked;
+                    None
+                }
+                _ => None,
+            }
+        }
+    }
+
+    static SESSION: Mutex<Session> = Mutex::new(Session::Unasked);
+
+    /// The session, also after a panic while it was held: the token it
+    /// holds is still to be revoked.
+    fn session() -> MutexGuard<'static, Session> {
+        SESSION.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn set(name: &str) -> Option<String> {
+        std::env::var(name).ok().filter(|value| !value.is_empty())
+    }
+
+    fn endpoint() -> String {
+        set(ENDPOINT).unwrap_or_else(|| CRATES_IO.to_string())
+    }
+
+    fn client() -> Result<reqwest::blocking::Client, String> {
+        reqwest::blocking::Client::builder()
+            .user_agent(USER_AGENT)
+            .timeout(Duration::from_secs(30))
+            .build()
+            .map_err(|err| format!("cannot prepare the request to crates.io: {err}"))
+    }
+
+    /// The token cargo publishes to crates.io with: `None` where the job has
+    /// no ID token for crates.io, or has a `CARGO_REGISTRY_TOKEN`, which a
+    /// crate's first publication needs and cargo then takes from the
+    /// environment. The error says why the run has no usable token; it
+    /// never holds a token.
+    pub fn token() -> Result<Option<String>, String> {
+        let Some(id_token) = set(ID_TOKEN) else {
+            return Ok(None);
+        };
+        let registry_token = || {
+            let set = set("CARGO_REGISTRY_TOKEN").is_some();
+            if set {
+                say(
+                    "warning: CARGO_REGISTRY_TOKEN is set, so cargo publishes with it instead of \
+                     crates.io's trusted publishing; delete the variable once crates.io trusts \
+                     this project's pipeline",
+                );
+            }
+            set
+        };
+        let mut asked = false;
+        let token = session().token(Instant::now(), registry_token, || {
+            asked = true;
+            exchange(&id_token)
+        });
+        // Said once the session holds the token, so that it is revoked
+        // however the run ends from here.
+        if asked && token.is_ok() {
+            say("Exchanged the job's ID token for a crates.io token.");
+        }
+        token
+    }
+
+    /// Writes a line to standard error, which may be closed: a run that
+    /// holds a token goes on, and revokes it.
+    fn say(line: &str) {
+        use std::io::Write;
+        let _ = writeln!(std::io::stderr(), "{line}");
+    }
+
+    /// Why crates.io refused the run's token, when it has expired.
+    pub fn expiry() -> Option<String> {
+        session().expiry(Instant::now())
+    }
+
+    /// Exchanges the job's ID token for a crates.io token.
+    fn exchange(id_token: &str) -> Result<String, String> {
+        let endpoint = endpoint();
+        let refused = |reason: String| {
+            let expiry = id_token_expiry(ID_TOKEN)
+                .map(|expiry| format!("{expiry}; "))
+                .unwrap_or_default();
+            format!("{expiry}{reason}")
+        };
+        let response = client()?
+            .post(&endpoint)
+            .json(&serde_json::json!({ "jwt": id_token }))
+            .send()
+            .map_err(|err| {
+                refused(format!(
+                    "cannot reach {endpoint} to exchange the job's ID token: {}",
+                    err.without_url()
+                ))
+            })?;
+        let status = response.status();
+        let body = response.text().map_err(|err| {
+            refused(format!(
+                "cannot read the answer of {endpoint} to the exchange of the job's ID token: {}",
+                err.without_url()
+            ))
+        })?;
+        if !status.is_success() {
+            let answer: String = body.chars().take(2000).collect();
+            return Err(refused(format!(
+                "crates.io did not exchange the job's ID token (HTTP {}): {answer}",
+                status.as_u16()
+            )));
+        }
+        let exchanged = serde_json::from_str::<serde_json::Value>(&body)
+            .ok()
+            .and_then(|answer| answer.get("token")?.as_str().map(str::to_string))
+            .filter(|token| !token.is_empty())
+            .ok_or("crates.io answered the exchange of the job's ID token without a token")?;
+        Ok(exchanged)
+    }
+
+    /// Revokes the run's token, if it holds one; the warning when crates.io
+    /// does not revoke it.
+    pub fn revoke() -> Option<String> {
+        let token = session().end(Instant::now())?;
+        let revoked = client().and_then(|client| {
+            client
+                .delete(endpoint())
+                .bearer_auth(token)
+                .send()
+                .map_err(|err| err.without_url().to_string())
+        });
+        let problem = match revoked {
+            Ok(response) if response.status().is_success() => {
+                say("Revoked the crates.io token.");
+                return None;
+            }
+            Ok(response) => format!("HTTP {}", response.status().as_u16()),
+            Err(problem) => problem,
+        };
+        Some(format!(
+            "crates.io did not revoke the token it exchanged for the job's ID token \
+             ({problem}); the token expires {} minutes after the exchange",
+            LIFETIME.as_secs() / 60
+        ))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn exchanged(at: Instant) -> Session {
+            let mut session = Session::Unasked;
+            let token = session.token(at, || false, || Ok("cio".to_string()));
+            assert_eq!(token, Ok(Some("cio".to_string())));
+            session
+        }
+
+        #[test]
+        fn one_exchange_serves_the_crates_of_its_lifetime() {
+            let start = Instant::now();
+            let mut session = exchanged(start);
+            let later = start + LIFETIME - Duration::from_secs(1);
+            let token = session.token(later, || false, || Err("exchanged again".to_string()));
+            assert_eq!(token, Ok(Some("cio".to_string())));
+            assert_eq!(session.expiry(later), None);
+            assert_eq!(session.end(later), Some("cio".to_string()));
+        }
+
+        #[test]
+        fn expired_token_publishes_no_further_crate_and_is_not_exchanged_again() {
+            let start = Instant::now();
+            let mut session = exchanged(start);
+            let later = start + LIFETIME + Duration::from_secs(90);
+            let refused = session
+                .token(later, || false, || Ok("another".to_string()))
+                .unwrap_err();
+            assert!(
+                refused.starts_with(
+                    "the crates.io token that this run exchanged for the job's ID token expired \
+                     90 seconds ago: it lives 30 minutes, and crates.io exchanges an ID token once"
+                ),
+                "{refused}"
+            );
+            assert!(refused.contains("run the job again"), "{refused}");
+            // What a refused `cargo publish` is explained with.
+            assert_eq!(session.expiry(later), Some(refused));
+            // Nothing is left to revoke.
+            assert_eq!(session.end(later), None);
+        }
+
+        #[test]
+        fn failed_exchange_is_reported_to_every_crate_without_another_exchange() {
+            let now = Instant::now();
+            let mut session = Session::Unasked;
+            let first = session.token(now, || false, || Err("the answer was lost".to_string()));
+            assert_eq!(first, Err("the answer was lost".to_string()));
+            let second = session.token(now, || false, || Err("JWT has already been used".into()));
+            assert_eq!(second, Err("the answer was lost".to_string()));
+            assert_eq!(session.end(now), None);
+        }
+
+        #[test]
+        fn registry_token_is_asked_about_once() {
+            let now = Instant::now();
+            let mut session = Session::Unasked;
+            let mut asked = 0;
+            for _ in 0..2 {
+                let token = session.token(
+                    now,
+                    || {
+                        asked += 1;
+                        true
+                    },
+                    || Err("exchanged".to_string()),
+                );
+                assert_eq!(token, Ok(None));
+            }
+            assert_eq!(asked, 1);
+        }
+
+        #[test]
+        fn ended_session_gives_no_token() {
+            let now = Instant::now();
+            let mut session = exchanged(now);
+            assert_eq!(session.end(now), Some("cio".to_string()));
+            assert_eq!(session.end(now), None);
+            let token = session.token(now, || false, || Ok("another".to_string()));
+            assert!(token.is_err(), "{token:?}");
+        }
     }
 }
 
@@ -941,6 +1300,7 @@ fn metadata(root: &Path, manifest: &Path, cargo: Option<&Path>) -> Result<Metada
     for (key, value) in PLAIN_OUTPUT {
         command.env(key, value);
     }
+    command.env_remove(super::CRATES_IO_ID_TOKEN);
     if let Some(cargo) = cargo {
         command.cargo_path(cargo);
     }

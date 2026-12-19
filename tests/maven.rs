@@ -13,6 +13,7 @@ use std::process::Command;
 use common::Repo;
 use common::maven::{HttpRepository, Units, redeploy};
 use common::publish::{GitLab, TOKEN};
+use predicates::prelude::*;
 use predicates::str::contains;
 use serde_json::Value;
 
@@ -793,6 +794,44 @@ fn failed_deployment_is_not_taken_for_a_present_one() {
             "module `com.acme:billing-api` has nothing but lacks billing-api-1.4.0.jar, \
              billing-api-1.4.0.pom",
         ));
+    for mock in writes {
+        mock.assert();
+    }
+}
+
+/// A release build that fails is not a registry that did not answer: the
+/// run stops before any publication and says that the build has to succeed,
+/// not to run the job again once the registries answer.
+#[test]
+#[ignore = "needs Maven, a JDK and Maven Central; see the module's comment"]
+fn failed_release_build_is_not_taken_for_a_registry_without_an_answer() {
+    let maven = Maven::new();
+    let units = Units {
+        billing_api_packaging: "jar",
+        ..maven.units()
+    };
+    let repo = billing_release(&units);
+    repo.write(
+        "billing/billing-api/src/main/java/Broken.java",
+        "class Broken {\n",
+    );
+    repo.git(&["add", "--all"]);
+    repo.git(&["commit", "--quiet", "--amend", "--no-edit"]);
+    let mut gitlab = GitLab::new();
+    gitlab.no_tag("billing-v1.4.0");
+    let writes = gitlab.no_writes();
+    publish(&maven, &repo, &gitlab)
+        .assert()
+        .code(2)
+        .stderr(contains(
+            "cannot tell whether its Maven deploy repository holds `billing` 1.4.0: the release \
+             build failed: ",
+        ))
+        .stderr(contains(
+            "Nothing was published, uploaded or tagged; a release build failed, and running the \
+             job again helps only once it succeeds.",
+        ))
+        .stderr(contains("once the registries answer").not());
     for mock in writes {
         mock.assert();
     }

@@ -379,6 +379,20 @@ pub trait Adapter: Sync {
     /// tool and the credentials of the environment, without logging in.
     /// Never replaces or withdraws a version.
     fn publish(&self, request: &PublishRequest) -> Result<Published, AdapterError>;
+
+    /// Whether publishing a unit needs its registry to list the units it
+    /// depends on, as cargo does, which resolves a crate's dependencies
+    /// from the registry as it packages the crate.
+    fn needs_listed_dependencies(&self) -> bool {
+        false
+    }
+
+    /// Ends the run's publications, giving back what `publish` took for
+    /// them, such as a registry token; what it could not give back, as
+    /// warnings.
+    fn finish_publishing(&self) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 /// The request for the tools that publishing runs.
@@ -510,6 +524,10 @@ pub struct Publication {
     pub highest: Option<String>,
     /// Why the tool could not answer, in its words; `None` when it did.
     pub problem: Option<String>,
+    /// Whether `problem` is a failure of the unit's own release build, which
+    /// comes before the question to the registry: the registry was not
+    /// asked, and asking again changes nothing until the build succeeds.
+    pub unbuilt: bool,
 }
 
 /// The answer about `version` of `unit` from a registry that lists
@@ -526,7 +544,53 @@ fn publication(unit: &str, version: &str, registry: String, versions: &[String])
             .max()
             .map(|v| v.to_string()),
         problem: None,
+        unbuilt: false,
     }
+}
+
+/// How close to its expiry an ID token no longer counts as usable: an
+/// exchange that starts later may end after it.
+const ID_TOKEN_MARGIN: u64 = 60;
+
+/// The reason a registry refused the job's ID token in the environment
+/// variable `name`, when the token has expired or is about to: GitLab gives
+/// a job's ID tokens the job's timeout as their lifetime, and 5 minutes when
+/// the job sets none, and never renews them. `None` for a token that is
+/// absent, still valid, or not a JSON Web Token with an expiry.
+fn id_token_expiry(name: &str) -> Option<String> {
+    let token = std::env::var(name).ok()?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_secs();
+    describe_expiry(name, expiry_of(&token)?, now)
+}
+
+/// The `exp` claim of a JSON Web Token.
+fn expiry_of(token: &str) -> Option<u64> {
+    use base64::Engine;
+    let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(token.split('.').nth(1)?.trim_end_matches('='))
+        .ok()?;
+    serde_json::from_slice::<serde_json::Value>(&payload)
+        .ok()?
+        .get("exp")?
+        .as_u64()
+}
+
+fn describe_expiry(name: &str, expiry: u64, now: u64) -> Option<String> {
+    let state = if expiry <= now {
+        format!("expired {} seconds ago", now - expiry)
+    } else if expiry <= now + ID_TOKEN_MARGIN {
+        format!("expires in {} seconds", expiry - now)
+    } else {
+        return None;
+    };
+    Some(format!(
+        "the job's ID token {name} {state}; GitLab gives a job's ID tokens the job's timeout as \
+         their lifetime, and 5 minutes when the job sets none, so the job needs a `timeout` \
+         longer than its publication takes"
+    ))
 }
 
 /// The variables that turn colour off in the tools whose output an adapter
@@ -563,6 +627,16 @@ pub fn without_cargo_tokens(command: &mut std::process::Command) -> &mut std::pr
     command
 }
 
+/// The job's ID token that crates.io's trusted publishing exchanges.
+pub const CRATES_IO_ID_TOKEN: &str = "CRATES_IO_ID_TOKEN";
+
+/// Keeps the job's ID token for crates.io from `command`: only this process
+/// exchanges it, and until then it is worth a crates.io token to whatever
+/// reads it, a package's lifecycle script included.
+pub fn without_id_token(command: &mut std::process::Command) -> &mut std::process::Command {
+    command.env_remove(CRATES_IO_ID_TOKEN)
+}
+
 /// The adapter error of a tool that cannot run, naming `file` and what the
 /// tool was run for, such as `asking the registry`.
 fn tool_error(err: &std::io::Error, tool: &str, file: &str, purpose: &str) -> AdapterError {
@@ -586,7 +660,7 @@ fn run_tool(
     if tool != "cargo" {
         without_cargo_tokens(command);
     }
-    command
+    without_id_token(command)
         .envs(PLAIN_OUTPUT)
         .stdin(std::process::Stdio::null())
         .output()
@@ -606,7 +680,7 @@ fn stream_tool(
     if tool != "cargo" {
         without_cargo_tokens(command);
     }
-    let mut child = command
+    let mut child = without_id_token(command)
         .envs(PLAIN_OUTPUT)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
@@ -678,7 +752,7 @@ pub fn refresh(root: &Path, lockfile: &Lockfile) -> Result<(), AdapterError> {
     if tool != "cargo" {
         without_cargo_tokens(&mut command);
     }
-    let output = command
+    let output = without_id_token(&mut command)
         .args(args)
         .envs(PLAIN_OUTPUT)
         .current_dir(root.join(&lockfile.dir))
@@ -779,6 +853,27 @@ fn resolve_dir(base: &str, path: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn id_token_near_its_expiry_is_named() {
+        use base64::Engine;
+        let token = |claims: &str| {
+            let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(claims);
+            format!("e30.{payload}.c2ln")
+        };
+        assert_eq!(expiry_of(&token(r#"{"exp":1000}"#)), Some(1000));
+        assert_eq!(expiry_of(&token(r#"{"sub":"x"}"#)), None);
+        assert_eq!(expiry_of("not a token"), None);
+        let expired = describe_expiry("NPM_ID_TOKEN", 1000, 1300).unwrap_or_default();
+        assert!(
+            expired.starts_with("the job's ID token NPM_ID_TOKEN expired 300 seconds ago;"),
+            "{expired}"
+        );
+        assert!(expired.contains("5 minutes when the job sets none"));
+        let expiring = describe_expiry("NPM_ID_TOKEN", 1000, 950).unwrap_or_default();
+        assert!(expiring.contains("expires in 50 seconds"), "{expiring}");
+        assert_eq!(describe_expiry("NPM_ID_TOKEN", 1000, 900), None);
+    }
 
     #[test]
     fn cargo_tokens_by_name() {

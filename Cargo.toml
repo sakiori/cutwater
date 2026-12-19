@@ -24,6 +24,7 @@ pkg-fmt = "tgz"
 
 [dependencies]
 anyhow = "1.0.104"
+base64 = "0.22.1"
 bstr = { version = "1.13.1", default-features = false, features = ["std"] }
 cargo_metadata = "0.23.1"
 clap = { version = "4.6.7", features = ["derive"] }
@@ -38,6 +39,9 @@ jsonc-parser = { version = "0.34.0", features = ["cst"] }
 nodejs-semver = "7.0.0"
 petgraph = { version = "0.8.3", default-features = false, features = ["std"] }
 petname = { version = "3.2.0", default-features = false, features = ["default-rng", "default-words"] }
+# The client the gitlab crate brings, with its features; the Cargo adapter
+# exchanges and revokes crates.io's trusted publishing token with it.
+reqwest = { version = "0.13.5", default-features = false, features = ["blocking", "json", "rustls"] }
 roxmltree = "0.21.2"
 schemars = "1.2.3"
 semver = { version = "1.0.28", features = ["serde"] }

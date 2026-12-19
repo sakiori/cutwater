@@ -11,8 +11,8 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-use mockito::{Matcher, Server};
-use serde_json::{Value, json};
+use mockito::Server;
+use serde_json::Value;
 
 const TEMPLATE: &str = include_str!("../templates/release.yml");
 /// The release pipeline of cutwater, as GitLab.com's ID tokens name it in
@@ -41,14 +41,6 @@ fn jobs() -> Value {
         panic!("the template has a spec and a document of jobs");
     };
     jobs.clone()
-}
-
-/// The `after_script` that revokes a crates.io token a canceled job left.
-fn revocation_after_script() -> String {
-    jobs()[".cutwater-crates-io-trusted-publishing"]["after_script"][0]
-        .as_str()
-        .expect("trusted publishing on crates.io has an after_script")
-        .to_string()
 }
 
 /// A directory to run the steps in, with stand-ins for commands put first
@@ -425,120 +417,6 @@ fn binary_input_runs_the_pipeline_s_executable() {
     );
 }
 
-/// crates.io's endpoint of trusted publishing tokens, which exchanges
-/// `ID_TOKEN` for `TOKEN` and revokes `TOKEN`.
-const ID_TOKEN: &str = "eyJhbGciOiJSUzI1NiJ9.eyJhdWQiOiJjcmF0ZXMuaW8ifQ.c2lnbmF0dXJl";
-const TOKEN: &str = "cioAbCdEf0123456789";
-
-fn exchange(server: &mut Server, status: usize, body: &str) -> mockito::Mock {
-    server
-        .mock("POST", "/api/v1/trusted_publishing/tokens")
-        .match_header("content-type", "application/json")
-        .match_header(
-            "user-agent",
-            Matcher::Regex("^cutwater-ci-component ".to_string()),
-        )
-        .match_body(Matcher::Json(json!({ "jwt": ID_TOKEN })))
-        .with_status(status)
-        .with_body(body)
-        .create()
-}
-
-fn revocation(server: &mut Server, status: usize) -> mockito::Mock {
-    server
-        .mock("DELETE", "/api/v1/trusted_publishing/tokens")
-        .match_header("authorization", format!("Bearer {TOKEN}").as_str())
-        .match_header(
-            "user-agent",
-            Matcher::Regex("^cutwater-ci-component ".to_string()),
-        )
-        .with_status(status)
-        .create()
-}
-
-/// Runs the exchange around a command that records the token it was given
-/// and exits with `exit`.
-fn with_token(server: &Server, exit: u8) -> (Job, Output) {
-    let job = Job::new();
-    job.fake(
-        "publish-crates",
-        &format!("printf %s \"$CARGO_REGISTRY_TOKEN\" > ../given\nexit {exit}\n"),
-    );
-    let output = job.run(
-        &format!(
-            "cutwater_with_crates_io_token '{}/api/v1/trusted_publishing/tokens' publish-crates",
-            server.url()
-        ),
-        &[("CRATES_IO_ID_TOKEN", ID_TOKEN)],
-    );
-    for text in [stdout(&output), stderr(&output)] {
-        assert!(!text.contains(TOKEN) && !text.contains(ID_TOKEN), "{text}");
-    }
-    (job, output)
-}
-
-#[test]
-fn crates_io_token_is_exchanged_for_the_command_and_revoked() {
-    let mut server = Server::new();
-    let exchanged = exchange(&mut server, 200, &format!(r#"{{"token":"{TOKEN}"}}"#));
-    let revoked = revocation(&mut server, 204);
-    let (job, output) = with_token(&server, 0);
-    assert_success(&output);
-    exchanged.assert();
-    revoked.assert();
-    assert_eq!(std::fs::read_to_string(job.path("given")).unwrap(), TOKEN);
-    assert!(stdout(&output).contains("revoked the crates.io token"));
-    // The secrets' directory is gone.
-    assert_eq!(job.path("tmp").read_dir().unwrap().count(), 0);
-}
-
-#[test]
-fn crates_io_token_is_revoked_after_a_failed_command() {
-    let mut server = Server::new();
-    let _exchanged = exchange(&mut server, 200, &format!(r#"{{"token":"{TOKEN}"}}"#));
-    let revoked = revocation(&mut server, 204);
-    let (_job, output) = with_token(&server, 3);
-    assert_eq!(output.status.code(), Some(3));
-    revoked.assert();
-}
-
-#[test]
-fn failed_revocation_only_warns() {
-    let mut server = Server::new();
-    let _exchanged = exchange(&mut server, 200, &format!(r#"{{"token":"{TOKEN}"}}"#));
-    let revoked = revocation(&mut server, 500);
-    let (_job, output) = with_token(&server, 0);
-    assert_success(&output);
-    revoked.assert();
-    assert!(stderr(&output).contains("warning: crates.io did not revoke the token (HTTP 500)"));
-}
-
-#[test]
-fn refused_exchange_runs_nothing() {
-    let mut server = Server::new();
-    let exchanged = exchange(
-        &mut server,
-        400,
-        r#"{"errors":[{"detail":"No matching Trusted Publishing config found"}]}"#,
-    );
-    let revoked = revocation(&mut server, 204).expect(0);
-    let (job, output) = with_token(&server, 0);
-    assert_failure(
-        &output,
-        "crates.io did not exchange the job's ID token (HTTP 400): {\"errors\":[{\"detail\":\"No matching",
-    );
-    exchanged.assert();
-    revoked.assert();
-    assert!(!job.path("given").exists());
-}
-
-#[test]
-fn exchange_without_an_id_token_runs_nothing() {
-    let job = Job::new();
-    let output = job.run("cutwater_with_crates_io_token http://127.0.0.1:9 true", &[]);
-    assert_failure(&output, "CRATES_IO_ID_TOKEN is not set");
-}
-
 #[test]
 fn publish_record_is_kept_when_publish_fails() {
     let job = Job::new();
@@ -548,7 +426,7 @@ fn publish_record_is_kept_when_publish_fails() {
     );
     let home = job.path("tmp");
     let output = job.run(
-        "cutwater_publish token http://127.0.0.1:9",
+        "cutwater_publish",
         &[("CUTWATER_HOME", home.to_str().unwrap())],
     );
     assert_eq!(output.status.code(), Some(1));
@@ -558,121 +436,47 @@ fn publish_record_is_kept_when_publish_fails() {
     );
 }
 
+/// GitLab gives a job's ID tokens the job's timeout as their lifetime, so
+/// `cutwater-publish` has one, long enough for the default wait for the
+/// registries and the tags after it, and asks for the ID tokens of the ways
+/// to authenticate that the inputs choose.
 #[test]
-fn trusted_publishing_publishes_with_trusted_publishing() {
-    let mut server = Server::new();
-    let exchanged = exchange(&mut server, 200, &format!(r#"{{"token":"{TOKEN}"}}"#));
-    let revoked = revocation(&mut server, 204);
-    let job = publishing_job("tool 0.2.0 cargo\napp 0.2.0 npm\n");
-    let output = publish_trusted(&job, &server);
-    assert_success(&output);
-    exchanged.assert();
-    revoked.assert();
-    assert_eq!(std::fs::read_to_string(job.path("given")).unwrap(), TOKEN);
-}
-
-/// A job with a stand-in for cutwater: `released` names `released`, and
-/// `publish` records the Cargo token it was given.
-fn publishing_job(released: &str) -> Job {
-    let job = Job::new();
-    job.fake(
-        "cutwater",
-        &format!(
-            "if [ \"$1\" = released ]; then printf '{released}'; exit 0; fi\n\
-             printf %s \"$CARGO_REGISTRY_TOKEN\" > ../given\necho '{{}}'\n"
-        ),
-    );
-    job
-}
-
-fn publish_trusted(job: &Job, server: &Server) -> Output {
-    let home = job.path("tmp");
-    job.run(
-        &format!(
-            "cutwater_publish trusted-publishing '{}/api/v1/trusted_publishing/tokens'",
-            server.url()
-        ),
-        &[
-            ("CUTWATER_HOME", home.to_str().unwrap()),
-            ("CRATES_IO_ID_TOKEN", ID_TOKEN),
-        ],
-    )
-}
-
-/// A crates.io outage cannot fail a pipeline that publishes no crate.
-#[test]
-fn no_exchange_without_a_cargo_release() {
-    let mut server = Server::new();
-    let exchanged = exchange(&mut server, 200, "{}").expect(0);
-    for released in ["", "app 0.2.0 npm\n"] {
-        let job = publishing_job(released);
-        let output = publish_trusted(&job, &server);
-        assert_success(&output);
-        assert!(stdout(&output).contains("exchanges no crates.io token"));
-        assert_eq!(std::fs::read_to_string(job.path("given")).unwrap(), "");
-    }
-    exchanged.assert();
-}
-
-/// A job canceled while it held the token leaves its authorization, which
-/// the after_script revokes; without one it does nothing.
-#[test]
-fn after_script_revokes_a_token_the_job_left() {
-    let mut server = Server::new();
-    let revoked = revocation(&mut server, 204);
-    let job = Job::new();
-    let secrets = job.path("tmp/cutwater-crates-io-41");
-    std::fs::create_dir(&secrets).unwrap();
-    std::fs::write(
-        secrets.join("authorization"),
-        format!("Authorization: Bearer {TOKEN}\n"),
-    )
-    .unwrap();
-    let tokens = format!("{}/api/v1/trusted_publishing/tokens", server.url());
-    let env = [
-        ("CI_JOB_ID", "41"),
-        ("CUTWATER_CRATES_IO_TOKENS", tokens.as_str()),
-    ];
-    let output = job.run(&revocation_after_script(), &env);
-    assert_success(&output);
-    revoked.assert();
-    assert!(stdout(&output).contains("revoked the crates.io token that the job left"));
-    assert!(!secrets.exists());
-
-    let revoked = revocation(&mut server, 204).expect(0);
-    let output = job.run(&revocation_after_script(), &env);
-    assert_success(&output);
-    revoked.assert();
-}
-
-#[test]
-fn registry_token_takes_the_place_of_trusted_publishing() {
-    let mut server = Server::new();
-    let exchanged = exchange(&mut server, 200, "{}").expect(0);
-    let job = Job::new();
-    job.fake(
-        "cutwater",
-        "printf %s \"$CARGO_REGISTRY_TOKEN\" > ../given\necho '{}'\n",
-    );
-    let home = job.path("tmp");
-    let output = job.run(
-        &format!(
-            "cutwater_publish trusted-publishing '{}/api/v1/trusted_publishing/tokens'",
-            server.url()
-        ),
-        &[
-            ("CUTWATER_HOME", home.to_str().unwrap()),
-            ("CRATES_IO_ID_TOKEN", ID_TOKEN),
-            ("CARGO_REGISTRY_TOKEN", "cio-first-publication"),
-        ],
-    );
-    assert_success(&output);
-    exchanged.assert();
+fn publish_job_has_a_timeout_and_the_id_tokens_of_its_authentication() {
+    let documents: Vec<Value> = serde_saphyr::from_multiple(TEMPLATE).unwrap();
+    let inputs = &documents[0]["spec"]["inputs"];
+    assert_eq!(inputs["publish-timeout"]["default"], "1h");
+    let jobs = jobs();
+    let publish = &jobs["cutwater-publish"];
+    assert_eq!(publish["timeout"], "$[[ inputs.publish-timeout ]]");
     assert_eq!(
-        std::fs::read_to_string(job.path("given")).unwrap(),
-        "cio-first-publication"
+        publish["extends"],
+        serde_json::json!([
+            ".cutwater-tool",
+            ".cutwater-npm-$[[ inputs.npm-auth ]]",
+            ".cutwater-crates-io-$[[ inputs.crates-io-auth ]]"
+        ])
     );
-    assert!(stderr(&output).contains("warning: CARGO_REGISTRY_TOKEN is set"));
+    assert_eq!(
+        jobs[".cutwater-npm-trusted-publishing"]["id_tokens"],
+        serde_json::json!({
+            "NPM_ID_TOKEN": { "aud": "npm:registry.npmjs.org" },
+            "SIGSTORE_ID_TOKEN": { "aud": "sigstore" }
+        })
+    );
+    assert_eq!(
+        jobs[".cutwater-crates-io-trusted-publishing"]["id_tokens"],
+        serde_json::json!({ "CRATES_IO_ID_TOKEN": { "aud": "crates.io" } })
+    );
+    for token in [
+        ".cutwater-npm-token",
+        ".cutwater-crates-io-token",
+        ".cutwater-tool",
+    ] {
+        assert_eq!(jobs[token].get("id_tokens"), None, "{token}");
+    }
+    // No shell step exchanges or revokes a token any more.
+    assert_eq!(publish.get("after_script"), None);
+    assert!(!TEMPLATE.contains("trusted_publishing/tokens"));
 }
 
 fn cosign() -> PathBuf {
@@ -747,11 +551,9 @@ fn steps_pass_shellcheck() {
         panic!("CUTWATER_TEST_SHELLCHECK names no shellcheck; see the module's comment")
     });
     let job = Job::new();
-    std::fs::write(job.path("after_script.sh"), revocation_after_script()).unwrap();
     let output = Command::new(shellcheck)
         .arg("--shell=sh")
         .arg(job.path("steps.sh"))
-        .arg(job.path("after_script.sh"))
         .output()
         .unwrap();
     assert_success(&output);
