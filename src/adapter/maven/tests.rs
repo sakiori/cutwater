@@ -611,7 +611,9 @@ fn units_build_in_dependency_order_with_released_versions() {
 
     // Every reference orders publication, test dependencies included,
     // since the release build resolves them.
-    let config = crate::config::Config::parse("[maven]\ndiscover = true\n").unwrap();
+    let config =
+        crate::config::Config::parse("[maven]\ndiscover = true\ntag = \"{unit}-v{version}\"\n")
+            .unwrap();
     let units = crate::units::Units::resolve(root, &config).unwrap();
     let edges = analysis.edges;
     let order = crate::graph::order(&units, &edges).unwrap();

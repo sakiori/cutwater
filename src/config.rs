@@ -187,7 +187,8 @@ pub enum CheckStep {
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
 pub struct AdapterSettings {
     /// Whether the adapter's publishable packages are units. Private npm
-    /// packages and crates with `publish = false` never are.
+    /// packages are never units, and a crate with `publish = false` is one
+    /// only when it is listed by hand.
     #[serde(default)]
     pub discover: bool,
     /// Names of discovered packages that are not units.
@@ -195,9 +196,8 @@ pub struct AdapterSettings {
     #[schemars(with = "Vec<String>")]
     pub exclude: Vec<Spanned<String>>,
     /// The template of the release tags of the adapter's units that set
-    /// none of their own, with the placeholders `{unit}` and `{version}`.
-    /// Default: `v{version}` when the repository has one unit,
-    /// `{unit}-v{version}` otherwise.
+    /// none of their own, with the placeholders `{unit}` and `{version}`,
+    /// such as `{unit}-v{version}`.
     pub tag: Option<String>,
 }
 
@@ -215,9 +215,8 @@ pub struct NpmSettings {
     #[schemars(with = "Vec<String>")]
     pub exclude: Vec<Spanned<String>>,
     /// The template of the release tags of the npm units that set none of
-    /// their own, with the placeholders `{unit}` and `{version}`. Default:
-    /// `v{version}` when the repository has one unit, `{unit}-v{version}`
-    /// otherwise.
+    /// their own, with the placeholders `{unit}` and `{version}`, such as
+    /// `{unit}-v{version}`.
     pub tag: Option<String>,
     /// The environment variable that holds the token of the npm registry.
     /// While it is set, npm receives, for its questions to the registry and
@@ -249,12 +248,18 @@ pub struct Discovery<'a> {
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
 pub struct UnitSettings {
     /// The unit's name, unique in the repository: for a discovered unit, its
-    /// package's name.
+    /// package's name. The version manifest records the unit's releases
+    /// under it, so a unit under another name is a new one.
     #[schemars(with = "String")]
     pub name: Spanned<String>,
     /// The unit's directory, relative to the repository root.
     pub path: Option<String>,
-    /// The ecosystem adapter that versions and publishes the unit.
+    /// The ecosystem adapter that versions and publishes the unit; `none`
+    /// for a unit of no ecosystem, whose version the version manifest alone
+    /// holds and which no registry takes. A crate with `publish = false`
+    /// that is listed with `cargo` has no registry either. The release of
+    /// such a unit is its tag, its GitLab release and its `assets`, and
+    /// `cutwater init --unit` adds it.
     pub adapter: Option<AdapterKind>,
     /// Patterns of the files the unit ships, relative to its path, in the
     /// syntax of `.gitignore`: a pattern naming a directory covers everything
@@ -275,14 +280,18 @@ pub struct UnitSettings {
     /// `.changeset/` and `.cutwater/` never count.
     pub built_from: Option<Vec<String>>,
     /// The template of the unit's release tags, with the placeholders
-    /// `{unit}` and `{version}`. Default: the `tag` of the unit's adapter. A
-    /// member of a fixed group takes the group's tags and sets none.
+    /// `{unit}` and `{version}`. Default: the `tag` of the unit's adapter;
+    /// a unit has to have one of the two. A member of a fixed group takes
+    /// the group's tags and sets none. A change holds from the unit's next
+    /// release on, as the version manifest records the tag of the last one.
     pub tag: Option<String>,
     /// Patterns of the release assets, relative to the repository root, in
     /// glob syntax: files that CI builds before `publish`, which uploads
     /// them to the project's generic package registry and links them from
     /// the release. Every pattern must match a file. `{version}` stands for
-    /// the version the unit releases, so that a pattern can name one file.
+    /// the version the unit releases, so that a pattern can name one file,
+    /// and a character class for one character of a name, never for a `/`.
+    /// A change holds from the unit's next release on.
     pub assets: Option<Vec<String>>,
     /// Files the published package of an npm unit must hold, relative to
     /// the package's root, with `/` separators and without patterns: files
@@ -292,7 +301,8 @@ pub struct UnitSettings {
     pub required_files: Option<Vec<String>>,
     /// The package name of the unit's release assets in the generic package
     /// registry, of letters, digits, `.`, `_`, `-` and `+`. Default: the
-    /// unit's name with every other character replaced by `-`.
+    /// unit's name with every other character replaced by `-`. A change
+    /// holds from the unit's next release on.
     pub registry_name: Option<String>,
 }
 
@@ -306,8 +316,9 @@ pub struct GroupSettings {
     /// The names of the group's units; a unit belongs to at most one group.
     pub units: Vec<String>,
     /// The template of the group's release tags, with the placeholders
-    /// `{group}` and `{version}`. Default: `v{version}` when the group holds
-    /// every unit of the repository, `{group}-v{version}` otherwise.
+    /// `{group}` and `{version}`. A change holds from the group's next
+    /// release on, as the version manifest records the tag of the last one.
+    #[schemars(required)]
     pub tag: Option<String>,
 }
 
@@ -454,12 +465,27 @@ impl Config {
             }
             AdapterKind::Cargo => &self.cargo,
             AdapterKind::Maven => &self.maven,
+            // Nothing discovers a unit without an adapter.
+            AdapterKind::None => {
+                return Discovery {
+                    discover: false,
+                    exclude: &[],
+                    tag: None,
+                };
+            }
         };
         Discovery {
             discover: settings.discover,
             exclude: &settings.exclude,
             tag: settings.tag.as_deref(),
         }
+    }
+
+    /// The entry of the unit `unit`; `None` for one that is not listed.
+    pub fn listed(&self, unit: &str) -> Option<&UnitSettings> {
+        self.units
+            .iter()
+            .find(|settings| settings.name.get_ref() == unit)
     }
 
     /// The line of the configuration file where `value` starts.

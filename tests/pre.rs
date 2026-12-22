@@ -1,13 +1,13 @@
 mod common;
 
-use common::Repo;
+use common::{Repo, released};
 use predicates::str::contains;
 
 fn package() -> Repo {
     Repo::with(
-        "[npm]\ndiscover = true\n",
+        "[npm]\ndiscover = true\ntag = \"{unit}-v{version}\"\n",
         &[
-            (".cutwater/versions.toml", "[units]\napi = \"1.4.2\"\n"),
+            (".cutwater/versions.toml", &released(&[("api", "1.4.2")])),
             ("package.json", r#"{"name": "api", "version": "1.4.2"}"#),
         ],
     )
@@ -93,7 +93,7 @@ fn prerelease_sequence() {
     assert!(!repo.path().join(".cutwater/pre.toml").exists());
     assert!(
         repo.read(".cutwater/versions.toml")
-            .contains("api = \"1.5.0\"\n")
+            .contains("api = { version = \"1.5.0\", tag = \"api-v1.5.0\" }\n")
     );
     assert!(repo.read("package.json").contains("\"version\": \"1.5.0\""));
     expect_test::expect![[r#"
@@ -175,11 +175,11 @@ fn changing_the_label_keeps_counting() {
 #[test]
 fn final_release_after_prereleases_caused_by_a_dependency() {
     let repo = Repo::with(
-        "[npm]\ndiscover = true\n",
+        "[npm]\ndiscover = true\ntag = \"{unit}-v{version}\"\n",
         &[
             (
                 ".cutwater/versions.toml",
-                "[units]\nui = \"0.4.1\"\nweb = \"1.3.0\"\n",
+                &released(&[("ui", "0.4.1"), ("web", "1.3.0")]),
             ),
             (
                 "package.json",
@@ -231,11 +231,11 @@ fn final_release_after_prereleases_caused_by_a_dependency() {
 #[test]
 fn final_release_keeps_a_peer_major_from_prerelease_mode() {
     let repo = Repo::with(
-        "[npm]\ndiscover = true\n",
+        "[npm]\ndiscover = true\ntag = \"{unit}-v{version}\"\n",
         &[
             (
                 ".cutwater/versions.toml",
-                "[units]\nui = \"0.4.1\"\nweb = \"1.3.0\"\n",
+                &released(&[("ui", "0.4.1"), ("web", "1.3.0")]),
             ),
             (
                 "package.json",

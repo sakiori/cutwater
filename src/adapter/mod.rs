@@ -4,6 +4,7 @@
 
 mod cargo;
 mod maven;
+mod none;
 mod npm;
 mod pnpm;
 mod walk;
@@ -27,16 +28,27 @@ pub enum AdapterKind {
     /// Maven units: an aggregator POM whose version is `${revision}`, with
     /// the modules that share its version.
     Maven,
+    /// No ecosystem: a unit whose files hold no version, such as a Go
+    /// command-line tool. Its version lives in the version manifest alone,
+    /// nothing publishes it, and its release is its tag, its GitLab release
+    /// and its release assets.
+    None,
 }
 
 impl AdapterKind {
-    pub const ALL: [AdapterKind; 3] = [AdapterKind::Npm, AdapterKind::Cargo, AdapterKind::Maven];
+    pub const ALL: [AdapterKind; 4] = [
+        AdapterKind::Npm,
+        AdapterKind::Cargo,
+        AdapterKind::Maven,
+        AdapterKind::None,
+    ];
 
     pub fn name(self) -> &'static str {
         match self {
             AdapterKind::Npm => "npm",
             AdapterKind::Cargo => "cargo",
             AdapterKind::Maven => "maven",
+            AdapterKind::None => "none",
         }
     }
 
@@ -45,6 +57,7 @@ impl AdapterKind {
             AdapterKind::Npm => &npm::Npm,
             AdapterKind::Cargo => &cargo::Cargo,
             AdapterKind::Maven => &maven::Maven,
+            AdapterKind::None => &none::NoAdapter,
         }
     }
 }
@@ -132,6 +145,11 @@ pub struct Inspection {
     /// `revision`: `check` and `goal` fail on it, and other commands go on.
     #[serde(default)]
     pub problems: Vec<PackageProblem>,
+    /// The units that no registry takes, such as a crate with
+    /// `publish = false`: nothing publishes them, and their release is
+    /// their tag, their GitLab release and their release assets.
+    #[serde(default)]
+    pub no_registry: Vec<String>,
 }
 
 /// The version a unit's files declare: for npm and Cargo, the version it
@@ -364,7 +382,9 @@ pub trait Adapter: Sync {
     fn adopt(&self, request: &InspectRequest) -> Result<Adoption, AdapterError>;
 
     /// Asks each unit's registry, through the ecosystem's tool and the
-    /// environment's settings, whether it holds a version of the unit.
+    /// environment's settings, whether it holds a version of the unit. It
+    /// is never asked about a unit that `inspect` names as having no
+    /// registry.
     fn published(&self, request: &PublishedRequest) -> Result<Publications, AdapterError>;
 
     /// Prepares what the units would publish, as publication prepares it,

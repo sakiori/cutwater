@@ -177,6 +177,19 @@ pub struct ReleaseLink {
     pub path: String,
 }
 
+/// A release that exists, with the assets it links.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Release {
+    pub links: Vec<LinkedAsset>,
+}
+
+/// A link of an existing release: its name and where it leads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkedAsset {
+    pub name: String,
+    pub url: String,
+}
+
 /// A release to create, tagging `commit` when its tag does not exist.
 #[derive(Debug, Clone)]
 pub struct NewRelease<'a> {
@@ -240,8 +253,8 @@ pub trait Forge {
     /// The commit a tag points at, `None` when the tag does not exist.
     fn tag(&self, name: &str) -> Result<Option<String>>;
 
-    /// Whether the release of a tag exists.
-    fn has_release(&self, tag: &str) -> Result<bool>;
+    /// The release of a tag, `None` when it does not exist.
+    fn release(&self, tag: &str) -> Result<Option<Release>>;
 
     /// The newest pipeline of `commit` on `branch`.
     fn latest_pipeline(&self, commit: &str, branch: &str) -> Result<Option<Pipeline>>;
@@ -265,4 +278,7 @@ pub trait Forge {
     /// Creates a release, and its tag on its commit where the tag does not
     /// exist.
     fn create_release(&self, release: &NewRelease) -> Result<()>;
+
+    /// Adds a link to the release of `tag`, which exists.
+    fn add_release_link(&self, tag: &str, link: &ReleaseLink) -> Result<()>;
 }

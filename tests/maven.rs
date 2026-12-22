@@ -226,7 +226,7 @@ fn plugin_cache(mvn: &Path) -> &'static Path {
     })
 }
 
-const CONFIG: &str = "[maven]\ndiscover = true\n";
+const CONFIG: &str = "[maven]\ndiscover = true\ntag = \"{unit}-v{version}\"\n";
 
 /// Every unit seeded at its last release: `billing` 1.3.0, `ledger` 2.1.0,
 /// `orders` 0.4.0.
@@ -294,8 +294,8 @@ fn release_build_of_a_dependent() {
     maven.deploy_unit(&repo.path().join("ledger"), "2.1.0", None);
     repo.write(
         ".cutwater/versions.toml",
-        "[units]\nbilling = \"1.4.0\"\nledger = { version = \"2.1.0\", seeded = true }\n\
-         orders = \"0.4.1\"\n",
+        "[units]\nbilling = { version = \"1.4.0\", tag = \"billing-v1.4.0\" }\nledger = { version = \"2.1.0\", seeded = true }\n\
+         orders = { version = \"0.4.1\", tag = \"orders-v0.4.1\" }\n",
     );
     Units {
         billing: "1.4.1-SNAPSHOT",
@@ -357,7 +357,7 @@ fn interrupted_deployment_completed_by_a_retry() {
     let (repo, _) = repository(&maven.units());
     repo.write(
         ".cutwater/versions.toml",
-        "[units]\nbilling = \"1.4.0\"\nledger = { version = \"2.1.0\", seeded = true }\n\
+        "[units]\nbilling = { version = \"1.4.0\", tag = \"billing-v1.4.0\" }\nledger = { version = \"2.1.0\", seeded = true }\n\
          orders = { version = \"0.4.0\", seeded = true }\n",
     );
     Units {
@@ -410,7 +410,7 @@ fn property_left_in_a_deployed_pom_fails_goal() {
     repo.write(
         ".cutwater/versions.toml",
         "[units]\nbilling = { version = \"1.3.0\", seeded = true }\n\
-         ledger = { version = \"2.1.0\", seeded = true }\norders = \"0.4.1\"\n",
+         ledger = { version = \"2.1.0\", seeded = true }\norders = { version = \"0.4.1\", tag = \"orders-v0.4.1\" }\n",
     );
     Units {
         orders: "0.4.2-SNAPSHOT",
@@ -426,6 +426,52 @@ fn property_left_in_a_deployed_pom_fails_goal() {
         .stderr(contains(
             "orders: module `com.acme:orders` would deploy a POM in which the dependency \
              `com.acme:billing-api` has the version `${billing.version}`",
+        ));
+}
+
+/// A new unit's first release at a version that its deploy repository holds,
+/// as after another name of the unit, would announce changes that the
+/// deployed files do not have.
+#[test]
+#[ignore = "needs Maven, a JDK and Maven Central; see the module's comment"]
+fn first_release_at_a_deployed_version_fails_goal() {
+    let maven = Maven::new();
+    let units = maven.units();
+    let (repo, _) = repository(&units);
+    let others = "[units]\nbilling = { version = \"1.3.0\", seeded = true }\n\
+                  orders = { version = \"0.4.0\", seeded = true }\n";
+    repo.write(".cutwater/versions.toml", others);
+    let target = repo.commit("ledger is new");
+    repo.write(
+        ".cutwater/versions.toml",
+        &format!("{others}ledger = {{ version = \"2.1.1\", tag = \"ledger-v2.1.1\" }}\n"),
+    );
+    Units {
+        ledger: "2.1.2-SNAPSHOT",
+        ledger_property: "2.1.2-SNAPSHOT",
+        ..units
+    }
+    .write(&repo);
+    repo.commit("Release");
+    let goal = || {
+        maven
+            .cutwater(&repo)
+            .args(["goal", "--base", &target])
+            .assert()
+    };
+    maven.deploy_unit(&repo.path().join("ledger"), "2.1.0", None);
+    goal().success();
+    maven.deploy_unit(&repo.path().join("ledger"), "2.1.1", None);
+    goal()
+        .code(1)
+        .stderr(contains(
+            "error: `ledger` would be released at 2.1.1, but the Maven repository `deploy` at \
+             file://",
+        ))
+        .stderr(contains("holds that version"))
+        .stderr(contains(
+            "raise the version that ledger/pom.xml `properties.revision` has on the default \
+             branch",
         ));
 }
 
@@ -514,7 +560,7 @@ fn billing_release(units: &Units) -> Repo {
     let (repo, _) = repository(units);
     repo.write(
         ".cutwater/versions.toml",
-        "[units]\nbilling = \"1.4.0\"\nledger = { version = \"2.1.0\", seeded = true }\n\
+        "[units]\nbilling = { version = \"1.4.0\", tag = \"billing-v1.4.0\" }\nledger = { version = \"2.1.0\", seeded = true }\n\
          orders = { version = \"0.4.0\", seeded = true }\n",
     );
     Units {
@@ -553,8 +599,8 @@ fn bom_import_of_a_co_released_producer() {
     maven.deploy_unit(&repo.path().join("ledger"), "2.1.0", None);
     repo.write(
         ".cutwater/versions.toml",
-        "[units]\nbilling = \"1.4.0\"\nledger = { version = \"2.1.0\", seeded = true }\n\
-         orders = \"0.4.1\"\n",
+        "[units]\nbilling = { version = \"1.4.0\", tag = \"billing-v1.4.0\" }\nledger = { version = \"2.1.0\", seeded = true }\n\
+         orders = { version = \"0.4.1\", tag = \"orders-v0.4.1\" }\n",
     );
     let units = Units {
         billing: "1.4.1-SNAPSHOT",
@@ -1013,7 +1059,7 @@ fn deployed_pom_importing_an_external_bom() {
     let (repo, _) = repository(&units);
     repo.write(
         ".cutwater/versions.toml",
-        "[units]\nbilling = { version = \"1.3.0\", seeded = true }\nledger = \"2.2.0\"\n\
+        "[units]\nbilling = { version = \"1.3.0\", seeded = true }\nledger = { version = \"2.2.0\", tag = \"ledger-v2.2.0\" }\n\
          orders = { version = \"0.4.0\", seeded = true }\n",
     );
     let next = Units {
@@ -1068,7 +1114,7 @@ fn module_with_an_external_parent_kept_in_its_deployed_pom() {
     let (repo, _) = repository(&units);
     repo.write(
         ".cutwater/versions.toml",
-        "[units]\nbilling = \"1.4.0\"\nledger = { version = \"2.1.0\", seeded = true }\n\
+        "[units]\nbilling = { version = \"1.4.0\", tag = \"billing-v1.4.0\" }\nledger = { version = \"2.1.0\", seeded = true }\n\
          orders = { version = \"0.4.0\", seeded = true }\n",
     );
     let next = Units {

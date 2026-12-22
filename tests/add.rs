@@ -7,10 +7,12 @@ use predicates::str::contains;
 const CONFIG: &str = r#"
 [cargo]
 discover = true
+tag = "{unit}-v{version}"
 
 [[group]]
 name = "sdk"
 units = ["api", "core"]
+tag = "{group}-v{version}"
 "#;
 
 fn workspace() -> Repo {

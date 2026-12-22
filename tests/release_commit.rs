@@ -10,18 +10,25 @@ use cutwater::release_commit;
 fn manifest(entries: &[(&str, &str)]) -> String {
     let mut text = String::from("[units]\n");
     for (unit, version) in entries {
-        text.push_str(&format!("{unit} = {version}\n"));
+        let release = match version.strip_prefix("seeded ") {
+            Some(version) => format!("version = \"{version}\", seeded = true"),
+            None => format!("version = \"{version}\", tag = \"{unit}-v{version}\""),
+        };
+        text.push_str(&format!("{unit} = {{ {release} }}\n"));
     }
     text
 }
 
 fn find(repo: &Repo, units: &[&str]) -> Vec<(String, String)> {
+    let releases = releases(repo, units);
+    assert!(releases.older.is_empty());
+    releases.commits.into_iter().collect()
+}
+
+fn releases(repo: &Repo, units: &[&str]) -> release_commit::Releases {
     let git = Git::discover(repo.path()).unwrap();
     let units: Vec<String> = units.iter().map(ToString::to_string).collect();
-    release_commit::find(&git, "main", &units)
-        .unwrap()
-        .into_iter()
-        .collect()
+    release_commit::find(&git, "main", &units).unwrap()
 }
 
 fn pair(unit: &str, commit: &str) -> (String, String) {
@@ -31,23 +38,17 @@ fn pair(unit: &str, commit: &str) -> (String, String) {
 #[test]
 fn merge_commit_not_the_release_branch_commit() {
     let repo = Repo::with(
-        "[npm]\ndiscover = true\n",
+        "[npm]\ndiscover = true\ntag = \"{unit}-v{version}\"\n",
         &[(
             ".cutwater/versions.toml",
-            &manifest(&[
-                ("api", "\"1.4.2\""),
-                ("core", "{ version = \"1.0.0\", seeded = true }"),
-            ]),
+            &manifest(&[("api", "1.4.2"), ("core", "seeded 1.0.0")]),
         )],
     );
     let adoption = repo.git(&["rev-parse", "HEAD"]);
     repo.git(&["checkout", "--quiet", "-b", "cutwater/release"]);
     repo.write(
         ".cutwater/versions.toml",
-        &manifest(&[
-            ("api", "\"1.4.3\""),
-            ("core", "{ version = \"1.0.0\", seeded = true }"),
-        ]),
+        &manifest(&[("api", "1.4.3"), ("core", "seeded 1.0.0")]),
     );
     let bot = repo.commit("Release");
     repo.git(&["checkout", "--quiet", "main"]);
@@ -79,20 +80,20 @@ fn merge_commit_not_the_release_branch_commit() {
 #[test]
 fn fast_forward_release_and_later_releases_of_other_units() {
     let repo = Repo::with(
-        "[npm]\ndiscover = true\n",
+        "[npm]\ndiscover = true\ntag = \"{unit}-v{version}\"\n",
         &[(
             ".cutwater/versions.toml",
-            &manifest(&[("api", "\"1.4.2\""), ("core", "\"2.0.0\"")]),
+            &manifest(&[("api", "1.4.2"), ("core", "2.0.0")]),
         )],
     );
     repo.write(
         ".cutwater/versions.toml",
-        &manifest(&[("api", "\"1.4.3\""), ("core", "\"2.0.0\"")]),
+        &manifest(&[("api", "1.4.3"), ("core", "2.0.0")]),
     );
     let api = repo.commit("Release api");
     repo.write(
         ".cutwater/versions.toml",
-        &manifest(&[("api", "\"1.4.3\""), ("core", "\"2.1.0\"")]),
+        &manifest(&[("api", "1.4.3"), ("core", "2.1.0")]),
     );
     let core = repo.commit("Release core");
     repo.write("README.md", "after\n");
@@ -107,19 +108,13 @@ fn fast_forward_release_and_later_releases_of_other_units() {
 #[test]
 fn shallow_clone_is_deepened_to_the_release_commit() {
     let origin = Repo::with(
-        "[npm]\ndiscover = true\n",
-        &[(
-            ".cutwater/versions.toml",
-            &manifest(&[("api", "\"1.0.0\"")]),
-        )],
+        "[npm]\ndiscover = true\ntag = \"{unit}-v{version}\"\n",
+        &[(".cutwater/versions.toml", &manifest(&[("api", "1.0.0")]))],
     );
     for _ in 0..120 {
         origin.git(&["commit", "--quiet", "--allow-empty", "--message", "older"]);
     }
-    origin.write(
-        ".cutwater/versions.toml",
-        &manifest(&[("api", "\"1.1.0\"")]),
-    );
+    origin.write(".cutwater/versions.toml", &manifest(&[("api", "1.1.0")]));
     let release = origin.commit("Release");
     for _ in 0..60 {
         origin.git(&["commit", "--quiet", "--allow-empty", "--message", "later"]);
@@ -135,11 +130,8 @@ fn shallow_clone_is_deepened_to_the_release_commit() {
 #[test]
 fn rewritten_branch_stops_the_deepening() {
     let origin = Repo::with(
-        "[npm]\ndiscover = true\n",
-        &[(
-            ".cutwater/versions.toml",
-            &manifest(&[("api", "\"1.0.0\"")]),
-        )],
+        "[npm]\ndiscover = true\ntag = \"{unit}-v{version}\"\n",
+        &[(".cutwater/versions.toml", &manifest(&[("api", "1.0.0")]))],
     );
     for _ in 0..5 {
         origin.git(&["commit", "--quiet", "--allow-empty", "--message", "later"]);

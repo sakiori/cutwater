@@ -7,11 +7,11 @@ use predicates::str::contains;
 /// `testkit` for development only; `web` and `ui` are a fixed group.
 fn workspace() -> Repo {
     Repo::with(
-        "[npm]\ndiscover = true\n\n[[group]]\nname = \"frontend\"\nunits = [\"web\", \"ui\"]\n",
+        "[npm]\ndiscover = true\ntag = \"{unit}-v{version}\"\n\n[[group]]\nname = \"frontend\"\nunits = [\"web\", \"ui\"]\ntag = \"{group}-v{version}\"\n",
         &[
             (
                 ".cutwater/versions.toml",
-                "[units]\napi = \"1.4.2\"\ncore = \"1.2.0\"\ntestkit = { version = \"0.4.0\", seeded = true }\nui = \"2.1.0\"\nweb = \"2.1.0\"\n",
+                "[units]\napi = { version = \"1.4.2\", tag = \"api-v1.4.2\" }\ncore = { version = \"1.2.0\", tag = \"core-v1.2.0\" }\ntestkit = { version = \"0.4.0\", seeded = true }\nui = { version = \"2.1.0\", tag = \"ui-v2.1.0\" }\nweb = { version = \"2.1.0\", tag = \"web-v2.1.0\" }\n",
             ),
             (
                 "package.json",
@@ -209,7 +209,7 @@ fn unknown_unit_in_a_changeset_is_refused() {
 #[test]
 fn inherited_version_outside_a_group_is_refused() {
     let repo = Repo::with(
-        "[cargo]\ndiscover = true\n",
+        "[cargo]\ndiscover = true\ntag = \"{unit}-v{version}\"\n",
         &[
             (
                 "Cargo.toml",

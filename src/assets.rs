@@ -5,9 +5,10 @@
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
-use globset::GlobBuilder;
+use globset::{Glob, GlobBuilder, GlobMatcher, GlobSet, GlobSetBuilder};
 use sha2::{Digest, Sha256};
 
+use crate::forge::Release;
 use crate::units::Unit;
 
 /// A file of a unit's release assets.
@@ -30,6 +31,168 @@ pub fn for_version(pattern: &str, version: &str) -> String {
     pattern.replace(VERSION, version)
 }
 
+/// An asset pattern for one version.
+///
+/// The generic package registry and a release know a file by its name
+/// alone, so the pattern has to tell which names it gives, too. A file is
+/// one of its assets where the path matches the pattern and the name one of
+/// those, so that whatever is uploaded for a pattern is recognised by it
+/// afterwards.
+pub struct AssetPattern {
+    path: GlobMatcher,
+    names: GlobSet,
+    /// Where the matches lie.
+    directory: String,
+}
+
+impl AssetPattern {
+    /// `written`, as the configuration states it, for `version`; an error
+    /// says what is wrong with it.
+    pub fn new(written: &str, version: &str) -> Result<AssetPattern, String> {
+        let pattern = for_version(written, version);
+        let glob = |pattern: &str| -> Result<Glob, String> {
+            GlobBuilder::new(pattern)
+                .literal_separator(true)
+                .build()
+                .map_err(|err| err.to_string())
+        };
+        let path = glob(&pattern)?.compile_matcher();
+        let mut named = Vec::new();
+        collect_names(&pattern, &mut named)?;
+        if named.is_empty() {
+            return Err(format!(
+                "it names a directory; name the files in it, as `{written}*` does"
+            ));
+        }
+        let mut names = GlobSetBuilder::new();
+        for name in &named {
+            names.add(glob(name)?);
+        }
+        Ok(AssetPattern {
+            path,
+            names: names.build().map_err(|err| err.to_string())?,
+            directory: literal_prefix(&pattern),
+        })
+    }
+
+    /// Whether the pattern can give a file named `name`.
+    pub fn names(&self, name: &str) -> bool {
+        self.names.is_match(name)
+    }
+
+    /// Whether the file `name` at `path`, relative to the repository root,
+    /// is one of the pattern's assets.
+    fn matches(&self, path: &str, name: &str) -> bool {
+        self.path.is_match(path) && self.names(name)
+    }
+}
+
+/// The characters of a glob that structure its path, each with its place:
+/// `/`, and `{`, `,` and `}` of its alternatives. A backslash takes the
+/// meaning from the character after it, except from a `/`; a character class
+/// stands for one character of a name, so one that lists `/` alone or among
+/// others is refused, unless it excludes it.
+fn structure(pattern: &str) -> Result<Vec<(usize, char)>, String> {
+    let mut found = Vec::new();
+    let mut depth = 0usize;
+    let mut chars = pattern.char_indices().peekable();
+    while let Some((at, c)) = chars.next() {
+        match c {
+            '\\' => {
+                if let Some((at, '/')) = chars.next() {
+                    found.push((at, '/'));
+                }
+            }
+            '[' => {
+                let excludes = chars.next_if(|(_, c)| matches!(c, '!' | '^')).is_some();
+                // A `]` that comes first is a character of the class.
+                let mut first = true;
+                for (_, c) in chars.by_ref() {
+                    if c == ']' && !first {
+                        break;
+                    }
+                    if c == '/' && !excludes {
+                        return Err(
+                            "`/` in a character class: a class stands for one character of a \
+                             name; write the paths as alternatives, as `{a/b,a-b}`"
+                                .to_string(),
+                        );
+                    }
+                    first = false;
+                }
+            }
+            '{' => {
+                depth += 1;
+                found.push((at, c));
+            }
+            '}' => {
+                depth = depth.saturating_sub(1);
+                found.push((at, c));
+            }
+            ',' if depth > 0 => found.push((at, c)),
+            '/' => found.push((at, c)),
+            _ => {}
+        }
+    }
+    Ok(found)
+}
+
+/// Adds to `names` the patterns of the file names that the valid glob
+/// `pattern` gives: what follows its last `/`, for each of its alternatives
+/// where that `/` lies in one, as `dist/{l/kvm-linux,m/kvm-mac}` gives
+/// `kvm-linux` and `kvm-mac`.
+fn collect_names(pattern: &str, names: &mut Vec<String>) -> Result<(), String> {
+    let structure = structure(pattern)?;
+    let mut depth = 0usize;
+    let mut start = 0;
+    for &(at, c) in &structure {
+        match c {
+            '{' => depth += 1,
+            '}' => depth -= 1,
+            '/' if depth == 0 => start = at + 1,
+            _ => {}
+        }
+    }
+    // The ends of the alternatives of the group that is being read, and
+    // whether one of them holds a `/`.
+    let mut ends: Vec<usize> = Vec::new();
+    let mut divided = false;
+    for &(at, c) in structure.iter().filter(|(at, _)| *at >= start) {
+        match c {
+            '{' => {
+                depth += 1;
+                if depth == 1 {
+                    ends = vec![at];
+                    divided = false;
+                }
+            }
+            ',' if depth == 1 => ends.push(at),
+            '/' => divided = true,
+            '}' => {
+                depth -= 1;
+                if depth > 0 || !divided {
+                    continue;
+                }
+                let (before, after) = (&pattern[start..ends[0]], &pattern[at + 1..]);
+                ends.push(at);
+                for pair in ends.windows(2) {
+                    let alternative = &pattern[pair[0] + 1..pair[1]];
+                    // An empty alternative matches nothing.
+                    if !alternative.is_empty() {
+                        collect_names(&format!("{before}{alternative}{after}"), names)?;
+                    }
+                }
+                return Ok(());
+            }
+            _ => {}
+        }
+    }
+    if start < pattern.len() {
+        names.push(pattern[start..].to_string());
+    }
+    Ok(())
+}
+
 /// The files of the repository at `root` that the unit's asset patterns
 /// match for the release of `version`. Every pattern must match a file,
 /// every file must have a name the generic package registry accepts, and no
@@ -38,14 +201,14 @@ pub fn resolve(root: &Path, unit: &Unit, version: &str) -> Result<Vec<Asset>> {
     let mut assets: Vec<Asset> = Vec::new();
     for written in &unit.assets {
         let pattern = &for_version(written, version);
-        let matcher = GlobBuilder::new(pattern)
-            .literal_separator(true)
-            .build()
-            .with_context(|| format!("the asset pattern `{pattern}` of unit `{}`", unit.name))?
-            .compile_matcher();
-        let base = literal_prefix(pattern);
+        let matcher = AssetPattern::new(written, version).map_err(|problem| {
+            anyhow::anyhow!(
+                "the asset pattern `{written}` of unit `{}`: {problem}",
+                unit.name
+            )
+        })?;
         let mut matched = false;
-        let start = root.join(&base);
+        let start = root.join(&matcher.directory);
         if start.exists() {
             for entry in walkdir::WalkDir::new(&start).sort_by_file_name() {
                 let entry = entry.with_context(|| format!("cannot list {}", start.display()))?;
@@ -62,14 +225,14 @@ pub fn resolve(root: &Path, unit: &Unit, version: &str) -> Result<Vec<Asset>> {
                     .map(|part| part.as_os_str().to_string_lossy())
                     .collect::<Vec<_>>()
                     .join("/");
-                if !matcher.is_match(&relative) {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if !matcher.matches(&relative, &name) {
                     continue;
                 }
                 matched = true;
                 if assets.iter().any(|asset| asset.path == relative) {
                     continue;
                 }
-                let name = entry.file_name().to_string_lossy().into_owned();
                 if !is_file_name(&name) {
                     bail!(
                         "the release asset {relative} of unit `{}` has a name the generic package \
@@ -109,6 +272,64 @@ pub fn resolve(root: &Path, unit: &Unit, version: &str) -> Result<Vec<Asset>> {
         }
     }
     Ok(assets)
+}
+
+/// What a release lacks of a unit's files.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Lacking {
+    /// The files of the release that the unit's generic package holds and
+    /// the release does not link, by name.
+    pub unlinked: Vec<String>,
+    /// The asset patterns, as written, for which the package holds no file.
+    pub unmatched: Vec<String>,
+}
+
+impl Lacking {
+    pub fn is_empty(&self) -> bool {
+        self.unlinked.is_empty() && self.unmatched.is_empty()
+    }
+}
+
+/// What `release` lacks of the files of a unit released at `version` with
+/// the asset `patterns`. The files of the release are those of the unit's
+/// generic package that a pattern names, as its release commit's pipeline
+/// uploads every file it built there before it links any; any other file
+/// `held` there is none of the release's. So the release must link each of
+/// them, given by name and address, and the package must hold one for each
+/// pattern. This needs none of the files, so it holds in a checkout where
+/// they are not built. An error says what is wrong with a pattern.
+pub fn lacking(
+    patterns: &[String],
+    version: &str,
+    release: &Release,
+    held: &[(String, String)],
+) -> Result<Lacking, String> {
+    let mut lacking = Lacking::default();
+    let mut belongs = vec![false; held.len()];
+    for written in patterns {
+        let pattern = AssetPattern::new(written, version)
+            .map_err(|problem| format!("the asset pattern `{written}`: {problem}"))?;
+        let mut matched = false;
+        for ((name, _), belongs) in held.iter().zip(&mut belongs) {
+            if pattern.names(name) {
+                matched = true;
+                *belongs = true;
+            }
+        }
+        if !matched {
+            lacking.unmatched.push(written.clone());
+        }
+    }
+    for ((name, url), _) in held.iter().zip(belongs).filter(|(_, belongs)| *belongs) {
+        let linked = release
+            .links
+            .iter()
+            .any(|link| link.name == *name && link.url == *url);
+        if !linked && !lacking.unlinked.contains(name) {
+            lacking.unlinked.push(name.clone());
+        }
+    }
+    Ok(lacking)
 }
 
 /// The SHA-256 checksum of `content`, in lowercase hex.
@@ -173,6 +394,167 @@ mod tests {
             literal_prefix(&for_version("out/{version}/cli.zip", "1.2.0")),
             "out/1.2.0"
         );
+    }
+
+    #[test]
+    fn release_links_every_file_of_its_patterns() {
+        let url = |name: &str| format!("https://gitlab.example/{name}");
+        let release = |names: &[&str]| Release {
+            links: names
+                .iter()
+                .map(|name| crate::forge::LinkedAsset {
+                    name: name.to_string(),
+                    url: url(name),
+                })
+                .collect(),
+        };
+        let held = |names: &[&str]| -> Vec<(String, String)> {
+            names
+                .iter()
+                .map(|name| (name.to_string(), url(name)))
+                .collect()
+        };
+        let lacking = |patterns: &[String], release: &Release, held: &[(String, String)]| {
+            super::lacking(patterns, "1.2.0", release, held).unwrap()
+        };
+        let patterns = [
+            "dist/kvm-*".to_string(),
+            "dist/{version}/SHA256SUMS".to_string(),
+        ];
+        let all = ["kvm-darwin-arm64", "kvm-linux-amd64", "SHA256SUMS"];
+        assert!(lacking(&patterns, &release(&all), &held(&all)).is_empty());
+        // A file of the package that the release does not link, although
+        // its pattern has a linked file.
+        assert_eq!(
+            lacking(
+                &patterns,
+                &release(&["kvm-darwin-arm64", "SHA256SUMS"]),
+                &held(&all)
+            ),
+            Lacking {
+                unlinked: vec!["kvm-linux-amd64".to_string()],
+                unmatched: Vec::new(),
+            }
+        );
+        // A file that no pattern names is none of the release's.
+        let with_other = held(&[
+            "kvm-darwin-arm64",
+            "kvm-linux-amd64",
+            "SHA256SUMS",
+            "kvm.sbom",
+        ]);
+        assert!(lacking(&patterns, &release(&all), &with_other).is_empty());
+        // A link from elsewhere is not the package's file.
+        let elsewhere = Release {
+            links: vec![crate::forge::LinkedAsset {
+                name: "kvm-linux-amd64".to_string(),
+                url: "https://files.example/kvm-linux-amd64".to_string(),
+            }],
+        };
+        assert_eq!(
+            lacking(&patterns[..1], &elsewhere, &held(&["kvm-linux-amd64"])).unlinked,
+            ["kvm-linux-amd64"]
+        );
+        // A pattern without a file in the package, whatever the release
+        // links.
+        assert_eq!(
+            lacking(&patterns, &release(&all), &held(&["SHA256SUMS"])),
+            Lacking {
+                unlinked: Vec::new(),
+                unmatched: vec!["dist/kvm-*".to_string()],
+            }
+        );
+        assert!(lacking(&[], &release(&[]), &[]).is_empty());
+        let versioned = ["dist/cli-{version}.tar.gz".to_string()];
+        assert!(
+            lacking(
+                &versioned,
+                &release(&["cli-1.2.0.tar.gz"]),
+                &held(&["cli-1.2.0.tar.gz"])
+            )
+            .is_empty()
+        );
+        assert_eq!(
+            lacking(
+                &versioned,
+                &release(&["cli-1.1.0.tar.gz"]),
+                &held(&["cli-1.1.0.tar.gz"])
+            )
+            .unmatched,
+            ["dist/cli-{version}.tar.gz"]
+        );
+    }
+
+    #[test]
+    fn names_of_a_pattern() {
+        for (pattern, names) in [
+            ("kvm", &["kvm"][..]),
+            ("dist/kvm-*", &["kvm-*"]),
+            ("dist/**", &["**"]),
+            ("dist/**/*.zip", &["*.zip"]),
+            ("dist/{a,b}.zip", &["{a,b}.zip"]),
+            ("{dist,out}/kvm", &["kvm"]),
+            ("dist/{l/kvm-linux,m/kvm-mac}", &["kvm-linux", "kvm-mac"]),
+            ("{dist/a,out/b}.zip", &["a.zip", "b.zip"]),
+            (
+                "dist/kvm{/x,-{y,z/w}}.zip",
+                &["x.zip", "kvm-y.zip", "w.zip"],
+            ),
+            ("dist/{a/{b,c},d}", &["{b,c}", "d"]),
+            ("dist/{a/b,}", &["b"]),
+            ("dist/[!/]*", &["[!/]*"]),
+            ("dist/[]{]{a/b,c}", &["b", "[]{]c"]),
+            ("dist/a\\{b/c", &["c"]),
+            ("dist\\/kvm", &["kvm"]),
+            ("dist/a,b", &["a,b"]),
+        ] {
+            let mut found = Vec::new();
+            collect_names(pattern, &mut found).unwrap();
+            assert_eq!(found, names, "{pattern}");
+            assert!(AssetPattern::new(pattern, "1.2.0").is_ok(), "{pattern}");
+        }
+        // The pattern named instead is written as the configuration has it.
+        let problem = AssetPattern::new("dist/{version}/", "0.0.0").err().unwrap();
+        assert!(problem.contains("as `dist/{version}/*` does"), "{problem}");
+        for pattern in [
+            "dist/",
+            "dist/{a/,b/}",
+            "dist[/]kvm",
+            "dist/[a/]",
+            "dist/{a",
+        ] {
+            assert!(AssetPattern::new(pattern, "1.2.0").is_err(), "{pattern}");
+        }
+    }
+
+    /// Whatever file a pattern takes, it names, and it takes none whose
+    /// name it would not know again.
+    #[test]
+    fn pattern_names_the_files_it_takes() {
+        for (pattern, taken, left) in [
+            (
+                "dist/{l/kvm-linux,m/kvm-mac}",
+                &["dist/l/kvm-linux", "dist/m/kvm-mac"][..],
+                &["dist/kvm-linux", "dist/l/kvm-mac"][..],
+            ),
+            ("dist/**", &["dist/a", "dist/b/c"], &["a"]),
+            (
+                "dist/kvm[!a]x",
+                &["dist/kvm-x"],
+                &["dist/kvm/x", "dist/kvmax"],
+            ),
+            ("**/{a,b/*}.zip", &["a.zip", "x/b/c.zip"], &["x/b.zip"]),
+        ] {
+            let pattern = AssetPattern::new(pattern, "1.2.0").unwrap();
+            let name = |path: &str| path.rsplit('/').next().unwrap().to_string();
+            for path in taken {
+                assert!(pattern.matches(path, &name(path)), "{path}");
+                assert!(pattern.names(&name(path)), "{path}");
+            }
+            for path in left {
+                assert!(!pattern.matches(path, &name(path)), "{path}");
+            }
+        }
     }
 
     #[test]

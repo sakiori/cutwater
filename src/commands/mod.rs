@@ -12,7 +12,7 @@ pub mod released;
 pub mod status;
 pub mod version;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result};
 use semver::Version;
@@ -29,6 +29,15 @@ use crate::manifest::Manifest;
 use crate::plan::{self, Plan};
 use crate::prerelease::PreState;
 use crate::units::Units;
+
+/// `names` as a list, each in backquotes.
+fn quoted<T: AsRef<str>>(names: impl IntoIterator<Item = T>) -> String {
+    names
+        .into_iter()
+        .map(|name| format!("`{}`", name.as_ref()))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
 
 /// The variables GitLab CI sets for the branch of a branch pipeline.
 const COMMIT_BRANCH_VARIABLE: &str = "CI_COMMIT_BRANCH";
@@ -91,9 +100,20 @@ pub struct Inspected {
     pub edges: Vec<Edge>,
     /// What the units' files break of their adapters' rules.
     pub problems: Vec<PackageProblem>,
+    /// The units that no registry takes: their release is their tag, their
+    /// GitLab release and their release assets.
+    pub no_registry: BTreeSet<String>,
 }
 
 impl Inspected {
+    /// The version the files of `unit` declare; `None` also for a unit
+    /// whose files hold none, whose version the manifest alone holds.
+    pub fn declared_in_files(&self, unit: &str) -> Option<&UnitVersion> {
+        self.declared
+            .get(unit)
+            .filter(|declared| declared.location.file != crate::manifest::MANIFEST_FILE)
+    }
+
     /// Prints what the units' files break of their adapters' rules; `true`
     /// when they break none.
     pub fn print_problems(&self) -> bool {
@@ -128,6 +148,12 @@ impl Repository {
     /// The repository of the working tree `git` is bound to.
     pub fn open_with(git: Git) -> Result<Repository> {
         let config = Config::load(git.root())?;
+        Self::with(git, config)
+    }
+
+    /// The repository of the working tree `git` is bound to, with `config`
+    /// in place of the settings it holds.
+    pub fn with(git: Git, config: Config) -> Result<Repository> {
         check_component_release_branch(&config)?;
         let units = Units::resolve(git.root(), &config)?;
         Ok(Repository { git, config, units })
@@ -150,7 +176,7 @@ impl Repository {
         Publishing {
             token_variable: match kind {
                 AdapterKind::Npm => self.config.npm.token_variable.clone(),
-                AdapterKind::Cargo | AdapterKind::Maven => None,
+                AdapterKind::Cargo | AdapterKind::Maven | AdapterKind::None => None,
             },
             required_files: self
                 .units
@@ -167,6 +193,7 @@ impl Repository {
         let mut declared = BTreeMap::new();
         let mut edges = Vec::new();
         let mut problems = Vec::new();
+        let mut no_registry = BTreeSet::new();
         let released: Vec<VersionWrite> = Manifest::load(self.git.root())?
             .units
             .iter()
@@ -190,11 +217,13 @@ impl Repository {
             }
             edges.extend(inspection.edges);
             problems.extend(inspection.problems);
+            no_registry.extend(inspection.no_registry);
         }
         Ok(Inspected {
             declared,
             edges,
             problems,
+            no_registry,
         })
     }
 

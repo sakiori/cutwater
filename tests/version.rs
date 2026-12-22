@@ -3,7 +3,7 @@
 
 mod common;
 
-use common::Repo;
+use common::{Repo, released};
 use predicates::str::contains;
 
 fn changeset(releases: &[(&str, &str)], entry: &str) -> String {
@@ -20,11 +20,11 @@ fn changeset(releases: &[(&str, &str)], entry: &str) -> String {
 /// catalog and `workspace:*`; with its lockfile, committed.
 fn pnpm_workspace() -> Repo {
     let repo = Repo::with(
-        "[npm]\ndiscover = true\n",
+        "[npm]\ndiscover = true\ntag = \"{unit}-v{version}\"\n",
         &[
             (
                 ".cutwater/versions.toml",
-                "[units]\n\"@acme/api\" = \"1.4.2\"\n\"@acme/core\" = \"1.2.0\"\n",
+                &released(&[("@acme/api", "1.4.2"), ("@acme/core", "1.2.0")]),
             ),
             ("package.json", r#"{"name": "acme", "private": true}"#),
             (
@@ -113,12 +113,12 @@ fn pnpm_workspace_release() {
         "{lockfile}"
     );
     expect_test::expect![[r#"
-        # The released version of every unit. Only `cutwater init` and `cutwater version`
-        # write this file.
+        # The released version of every unit, and the tag of its release. Only `cutwater
+        # init` and `cutwater version` write this file.
 
         [units]
-        "@acme/api" = "1.5.0"
-        "@acme/core" = "2.0.0"
+        "@acme/api" = { version = "1.5.0", tag = "@acme/api-v1.5.0" }
+        "@acme/core" = { version = "2.0.0", tag = "@acme/core-v2.0.0" }
     "#]]
     .assert_eq(&repo.read(".cutwater/versions.toml"));
     expect_test::expect![[r#"
@@ -257,7 +257,7 @@ fn failing_tool_leaves_the_tree_as_it_was() {
 /// An npm workspace with its lockfile.
 fn npm_workspace(units: &str) -> Repo {
     let repo = Repo::with(
-        "[npm]\ndiscover = true\n",
+        "[npm]\ndiscover = true\ntag = \"{unit}-v{version}\"\n",
         &[
             (".cutwater/versions.toml", units),
             (
@@ -294,7 +294,11 @@ fn npm_workspace(units: &str) -> Repo {
 
 #[test]
 fn npm_lockfile_names_the_new_version() {
-    let repo = npm_workspace("[units]\napi = \"1.4.2\"\ncore = \"1.0.0\"\nexport = \"0.1.0\"\n");
+    let repo = npm_workspace(&released(&[
+        ("api", "1.4.2"),
+        ("core", "1.0.0"),
+        ("export", "0.1.0"),
+    ]));
     repo.write(
         ".changeset/a.md",
         &changeset(&[("api", "patch")], "Fix the export of empty tables."),
@@ -314,7 +318,11 @@ fn npm_lockfile_names_the_new_version() {
 
 #[test]
 fn first_release_of_a_new_package_and_removal_of_an_old_one() {
-    let repo = npm_workspace("[units]\napi = \"1.4.2\"\ncore = \"1.0.0\"\nold = \"3.1.0\"\n");
+    let repo = npm_workspace(&released(&[
+        ("api", "1.4.2"),
+        ("core", "1.0.0"),
+        ("old", "3.1.0"),
+    ]));
     repo.write(
         ".changeset/a.md",
         &changeset(&[("export", "minor")], "Export tables as CSV."),
@@ -335,9 +343,9 @@ fn first_release_of_a_new_package_and_removal_of_an_old_one() {
             .collect::<Vec<_>>(),
         [
             "[units]",
-            "api = \"1.4.2\"",
-            "core = \"1.0.0\"",
-            "export = \"0.1.0\""
+            "api = { version = \"1.4.2\", tag = \"api-v1.4.2\" }",
+            "core = { version = \"1.0.0\", tag = \"core-v1.0.0\" }",
+            "export = { version = \"0.1.0\", tag = \"export-v0.1.0\" }"
         ]
     );
     assert_eq!(
@@ -352,9 +360,12 @@ fn first_release_of_a_new_package_and_removal_of_an_old_one() {
 
 #[test]
 fn removal_rides_with_the_next_release() {
-    let repo = npm_workspace(
-        "[units]\napi = \"1.4.2\"\ncore = \"1.0.0\"\nexport = \"0.1.0\"\nlegacy = \"3.1.0\"\n",
-    );
+    let repo = npm_workspace(&released(&[
+        ("api", "1.4.2"),
+        ("core", "1.0.0"),
+        ("export", "0.1.0"),
+        ("legacy", "3.1.0"),
+    ]));
     repo.write(
         ".changeset/a.md",
         "---\n---\n\nDelete the legacy package.\n",
@@ -382,11 +393,11 @@ fn removal_rides_with_the_next_release() {
 #[test]
 fn changelog_is_titled_with_the_package_name() {
     let repo = Repo::with(
-        "[[unit]]\nname = \"cli-npm\"\npath = \"cli\"\nadapter = \"npm\"\n",
+        "[[unit]]\nname = \"cli-npm\"\npath = \"cli\"\nadapter = \"npm\"\ntag = \"v{version}\"\n",
         &[
             (
                 ".cutwater/versions.toml",
-                "[units]\n\"cli-npm\" = \"1.0.0\"\n",
+                &released(&[("cli-npm", "1.0.0")]),
             ),
             (
                 "cli/package.json",
@@ -407,11 +418,11 @@ fn changelog_is_titled_with_the_package_name() {
 
 fn cargo_workspace() -> Repo {
     let repo = Repo::with(
-        "[cargo]\ndiscover = true\n\n[[group]]\nname = \"sdk\"\nunits = [\"api\", \"core\"]\n",
+        "[cargo]\ndiscover = true\ntag = \"{unit}-v{version}\"\n\n[[group]]\nname = \"sdk\"\nunits = [\"api\", \"core\"]\ntag = \"{group}-v{version}\"\n",
         &[
             (
                 ".cutwater/versions.toml",
-                "[units]\napi = \"1.4.2\"\ncli = \"0.3.0\"\ncore = \"1.4.2\"\n",
+                &released(&[("api", "1.4.2"), ("cli", "0.3.0"), ("core", "1.4.2")]),
             ),
             (
                 "Cargo.toml",
@@ -482,7 +493,7 @@ fn cargo_workspace_release() {
 #[test]
 fn cycle_is_refused() {
     let repo = Repo::with(
-        "[npm]\ndiscover = true\n",
+        "[npm]\ndiscover = true\ntag = \"{unit}-v{version}\"\n",
         &[
             (
                 "package.json",
@@ -511,7 +522,11 @@ fn cycle_is_refused() {
 
 #[test]
 fn yarn_workspace_is_refused() {
-    let repo = npm_workspace("[units]\napi = \"1.4.2\"\ncore = \"1.0.0\"\nexport = \"0.1.0\"\n");
+    let repo = npm_workspace(&released(&[
+        ("api", "1.4.2"),
+        ("core", "1.0.0"),
+        ("export", "0.1.0"),
+    ]));
     repo.write("yarn.lock", "");
     repo.write(".changeset/a.md", &changeset(&[("api", "patch")], "Fix."));
     repo.cutwater()
@@ -547,7 +562,7 @@ fn closed_standard_output_ends_quietly_before_anything_is_written() {
 /// 0.4.0, or as `manifest` says, with the snapshots of `units`.
 fn maven_units(units: &common::maven::Units, manifest: &str) -> Repo {
     let repo = Repo::with(
-        "[maven]\ndiscover = true\n",
+        "[maven]\ndiscover = true\ntag = \"{unit}-v{version}\"\n",
         &[(".cutwater/versions.toml", manifest)],
     );
     units.write(&repo);
@@ -555,8 +570,7 @@ fn maven_units(units: &common::maven::Units, manifest: &str) -> Repo {
     repo
 }
 
-const MAVEN_RELEASED: &str =
-    "[units]\nbilling = \"1.3.0\"\nledger = \"2.1.0\"\norders = \"0.4.0\"\n";
+const MAVEN_RELEASED: &str = "[units]\nbilling = { version = \"1.3.0\", tag = \"billing-v1.3.0\" }\nledger = { version = \"2.1.0\", tag = \"ledger-v2.1.0\" }\norders = { version = \"0.4.0\", tag = \"orders-v0.4.0\" }\n";
 
 /// The value of the property `name` that the POM `file` defines.
 fn property(repo: &Repo, file: &str, name: &str) -> String {
@@ -584,13 +598,13 @@ fn maven_release_writes_the_next_snapshots() {
     // The deployed POM of `orders` names `billing`'s version exactly, so
     // `orders` is released with it.
     expect_test::expect![[r#"
-        # The released version of every unit. Only `cutwater init` and `cutwater version`
-        # write this file.
+        # The released version of every unit, and the tag of its release. Only `cutwater
+        # init` and `cutwater version` write this file.
 
         [units]
-        billing = "1.4.0"
-        ledger = "2.1.0"
-        orders = "0.4.1"
+        billing = { version = "1.4.0", tag = "billing-v1.4.0" }
+        ledger = { version = "2.1.0", tag = "ledger-v2.1.0" }
+        orders = { version = "0.4.1", tag = "orders-v0.4.1" }
     "#]]
     .assert_eq(&repo.read(".cutwater/versions.toml"));
     assert_eq!(
@@ -641,7 +655,7 @@ fn maven_test_dependency_releases_no_dependent() {
     repo.cutwater().arg("version").assert().success();
     assert!(
         repo.read(".cutwater/versions.toml")
-            .contains("orders = \"0.4.0\"")
+            .contains("orders = { version = \"0.4.0\", tag")
     );
     assert_eq!(
         property(&repo, "orders/pom.xml", "billing.version"),
@@ -654,7 +668,12 @@ fn maven_bom_that_manages_a_unit_importing_it() {
     let units = common::maven::Units::default();
     let repo = maven_units(
         &units,
-        "[units]\nbilling = \"1.3.0\"\nledger = \"2.1.0\"\norders = \"0.4.0\"\nplatform = \"1.0.0\"\n",
+        &released(&[
+            ("billing", "1.3.0"),
+            ("ledger", "2.1.0"),
+            ("orders", "0.4.0"),
+            ("platform", "1.0.0"),
+        ]),
     );
     repo.write(
         "platform/pom.xml",
@@ -700,9 +719,9 @@ fn maven_bom_that_manages_a_unit_importing_it() {
         ));
     let manifest = repo.read(".cutwater/versions.toml");
     for entry in [
-        "billing = \"1.4.0\"",
-        "orders = \"0.4.1\"",
-        "platform = \"1.0.1\"",
+        "billing = { version = \"1.4.0\", tag = \"billing-v1.4.0\" }",
+        "orders = { version = \"0.4.1\", tag = \"orders-v0.4.1\" }",
+        "platform = { version = \"1.0.1\", tag = \"platform-v1.0.1\" }",
     ] {
         assert!(manifest.contains(entry), "{entry}\n{manifest}");
     }
@@ -722,7 +741,7 @@ fn maven_prerelease_leads_to_its_final_version() {
     repo.cutwater().arg("version").assert().success();
     assert!(
         repo.read(".cutwater/versions.toml")
-            .contains("billing = \"1.4.0-beta.0\"")
+            .contains("tag = \"billing-v1.4.0-beta.0\"")
     );
     assert_eq!(
         property(&repo, "billing/pom.xml", "revision"),
@@ -741,7 +760,7 @@ fn maven_first_release_of_a_new_unit() {
             orders: "0.1.0-SNAPSHOT",
             ..common::maven::Units::default()
         },
-        "[units]\nbilling = \"1.3.0\"\nledger = \"2.1.0\"\n",
+        &released(&[("billing", "1.3.0"), ("ledger", "2.1.0")]),
     );
     repo.write(
         ".changeset/orders.md",
@@ -754,7 +773,7 @@ fn maven_first_release_of_a_new_unit() {
         .stdout(contains("orders new -> 0.1.0"));
     assert!(
         repo.read(".cutwater/versions.toml")
-            .contains("orders = \"0.1.0\"")
+            .contains("orders = { version = \"0.1.0\", tag = \"orders-v0.1.0\" }")
     );
     assert_eq!(
         property(&repo, "orders/pom.xml", "revision"),

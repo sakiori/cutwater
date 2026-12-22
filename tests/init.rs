@@ -99,8 +99,8 @@ fn repository_on_changesets() {
     "##]]
     .assert_eq(&repo.read(".cutwater/config.toml"));
     expect_test::expect![[r##"
-        # The released version of every unit. Only `cutwater init` and `cutwater version`
-        # write this file.
+        # The released version of every unit, and the tag of its release. Only `cutwater
+        # init` and `cutwater version` write this file.
 
         [units]
         "@acme/api" = { version = "1.4.2", seeded = true }
@@ -220,8 +220,8 @@ fn repository_without_changesets() {
     "##]]
     .assert_eq(&repo.read(".cutwater/config.toml"));
     expect_test::expect![[r##"
-        # The released version of every unit. Only `cutwater init` and `cutwater version`
-        # write this file.
+        # The released version of every unit, and the tag of its release. Only `cutwater
+        # init` and `cutwater version` write this file.
 
         [units]
         core = { version = "0.4.0", seeded = true }
@@ -643,7 +643,7 @@ fn maven_adoption_sets_producer_properties() {
     );
     assert!(
         repo.read(".cutwater/config.toml")
-            .contains("[maven]\ndiscover = true\n")
+            .contains("[maven]\ndiscover = true\ntag = \"{unit}-v{version}\"\n")
     );
     repo.cutwater()
         .args(["check", "--base", "HEAD"])

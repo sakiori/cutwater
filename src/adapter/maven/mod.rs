@@ -83,6 +83,7 @@ impl Adapter for Maven {
                 })
                 .collect(),
             edges: analysis.edges,
+            no_registry: Vec::new(),
         })
     }
 

@@ -106,6 +106,11 @@
           "description": "Maven units: an aggregator POM whose version is `${revision}`, with\nthe modules that share its version.",
           "type": "string",
           "const": "maven"
+        },
+        {
+          "description": "No ecosystem: a unit whose files hold no version, such as a Go\ncommand-line tool. Its version lives in the version manifest alone,\nnothing publishes it, and its release is its tag, its GitLab release\nand its release assets.",
+          "type": "string",
+          "const": "none"
         }
       ]
     },
@@ -114,7 +119,7 @@
       "type": "object",
       "properties": {
         "discover": {
-          "description": "Whether the adapter's publishable packages are units. Private npm\npackages and crates with `publish = false` never are.",
+          "description": "Whether the adapter's publishable packages are units. Private npm\npackages are never units, and a crate with `publish = false` is one\nonly when it is listed by hand.",
           "type": "boolean",
           "default": false
         },
@@ -127,7 +132,7 @@
           }
         },
         "tag": {
-          "description": "The template of the release tags of the adapter's units that set\nnone of their own, with the placeholders `{unit}` and `{version}`.\nDefault: `v{version}` when the repository has one unit,\n`{unit}-v{version}` otherwise.",
+          "description": "The template of the release tags of the adapter's units that set\nnone of their own, with the placeholders `{unit}` and `{version}`,\nsuch as `{unit}-v{version}`.",
           "type": [
             "string",
             "null"
@@ -210,11 +215,8 @@
           "type": "string"
         },
         "tag": {
-          "description": "The template of the group's release tags, with the placeholders\n`{group}` and `{version}`. Default: `v{version}` when the group holds\nevery unit of the repository, `{group}-v{version}` otherwise.",
-          "type": [
-            "string",
-            "null"
-          ]
+          "description": "The template of the group's release tags, with the placeholders\n`{group}` and `{version}`. A change holds from the group's next\nrelease on, as the version manifest records the tag of the last one.",
+          "type": "string"
         },
         "units": {
           "description": "The names of the group's units; a unit belongs to at most one group.",
@@ -227,7 +229,8 @@
       "additionalProperties": false,
       "required": [
         "name",
-        "units"
+        "units",
+        "tag"
       ]
     },
     "NpmSettings": {
@@ -248,7 +251,7 @@
           }
         },
         "tag": {
-          "description": "The template of the release tags of the npm units that set none of\ntheir own, with the placeholders `{unit}` and `{version}`. Default:\n`v{version}` when the repository has one unit, `{unit}-v{version}`\notherwise.",
+          "description": "The template of the release tags of the npm units that set none of\ntheir own, with the placeholders `{unit}` and `{version}`, such as\n`{unit}-v{version}`.",
           "type": [
             "string",
             "null"
@@ -283,7 +286,7 @@
       "type": "object",
       "properties": {
         "adapter": {
-          "description": "The ecosystem adapter that versions and publishes the unit.",
+          "description": "The ecosystem adapter that versions and publishes the unit; `none`\nfor a unit of no ecosystem, whose version the version manifest alone\nholds and which no registry takes. A crate with `publish = false`\nthat is listed with `cargo` has no registry either. The release of\nsuch a unit is its tag, its GitLab release and its `assets`, and\n`cutwater init --unit` adds it.",
           "anyOf": [
             {
               "$ref": "#/$defs/AdapterKind"
@@ -294,7 +297,7 @@
           ]
         },
         "assets": {
-          "description": "Patterns of the release assets, relative to the repository root, in\nglob syntax: files that CI builds before `publish`, which uploads\nthem to the project's generic package registry and links them from\nthe release. Every pattern must match a file. `{version}` stands for\nthe version the unit releases, so that a pattern can name one file.",
+          "description": "Patterns of the release assets, relative to the repository root, in\nglob syntax: files that CI builds before `publish`, which uploads\nthem to the project's generic package registry and links them from\nthe release. Every pattern must match a file. `{version}` stands for\nthe version the unit releases, so that a pattern can name one file,\nand a character class for one character of a name, never for a `/`.\nA change holds from the unit's next release on.",
           "type": [
             "array",
             "null"
@@ -314,7 +317,7 @@
           }
         },
         "name": {
-          "description": "The unit's name, unique in the repository: for a discovered unit, its\npackage's name.",
+          "description": "The unit's name, unique in the repository: for a discovered unit, its\npackage's name. The version manifest records the unit's releases\nunder it, so a unit under another name is a new one.",
           "type": "string"
         },
         "path": {
@@ -325,7 +328,7 @@
           ]
         },
         "registry-name": {
-          "description": "The package name of the unit's release assets in the generic package\nregistry, of letters, digits, `.`, `_`, `-` and `+`. Default: the\nunit's name with every other character replaced by `-`.",
+          "description": "The package name of the unit's release assets in the generic package\nregistry, of letters, digits, `.`, `_`, `-` and `+`. Default: the\nunit's name with every other character replaced by `-`. A change\nholds from the unit's next release on.",
           "type": [
             "string",
             "null"
@@ -352,7 +355,7 @@
           }
         },
         "tag": {
-          "description": "The template of the unit's release tags, with the placeholders\n`{unit}` and `{version}`. Default: the `tag` of the unit's adapter. A\nmember of a fixed group takes the group's tags and sets none.",
+          "description": "The template of the unit's release tags, with the placeholders\n`{unit}` and `{version}`. Default: the `tag` of the unit's adapter;\na unit has to have one of the two. A member of a fixed group takes\nthe group's tags and sets none. A change holds from the unit's next\nrelease on, as the version manifest records the tag of the last one.",
           "type": [
             "string",
             "null"

@@ -25,6 +25,10 @@ impl Bodies {
     }
 }
 
+/// A generic package: its name, its version, and its files, each with its
+/// name and content.
+pub type Package<'a> = (&'a str, &'a str, &'a [(&'a str, &'a str)]);
+
 /// A mock of project 7 on GitLab whose bot, user 1, is a Developer.
 pub struct GitLab {
     server: ServerGuard,
@@ -97,6 +101,63 @@ impl GitLab {
         }
     }
 
+    /// The tag `tag` points at `commit` and has a release that links the
+    /// files `links`, each by its name and address.
+    pub fn release_with(&mut self, tag: &str, commit: &str, links: &[(&str, String)]) {
+        let path = escaped(tag);
+        self.get(
+            &format!("/api/v4/projects/7/repository/tags/{path}"),
+            &format!(r#"{{"name": "{tag}", "commit": {{"id": "{commit}"}}}}"#),
+        );
+        let links: Vec<Value> = links
+            .iter()
+            .map(|(name, url)| serde_json::json!({"name": name, "url": url}))
+            .collect();
+        self.get(
+            &format!("/api/v4/projects/7/releases/{path}"),
+            &serde_json::json!({"tag_name": tag, "assets": {"links": links}}).to_string(),
+        );
+    }
+
+    /// Where the generic package registry serves `file` of a package.
+    pub fn file_url(&self, package: &str, version: &str, file: &str) -> String {
+        format!(
+            "{}/api/v4/projects/7/packages/generic/{package}/{version}/{file}",
+            self.url()
+        )
+    }
+
+    /// The generic packages the registry holds, each by its name and
+    /// version with its files and their content.
+    pub fn packages(&mut self, packages: &[Package]) {
+        let listed: Vec<Value> = packages
+            .iter()
+            .enumerate()
+            .map(|(id, (name, version, _))| {
+                serde_json::json!({"id": id + 1, "name": name, "version": version})
+            })
+            .collect();
+        self.get(
+            "/api/v4/projects/7/packages",
+            &Value::from(listed).to_string(),
+        );
+        for (id, (_, _, files)) in packages.iter().enumerate() {
+            let files: Vec<Value> = files
+                .iter()
+                .map(|(name, content)| {
+                    serde_json::json!({
+                        "file_name": name,
+                        "file_sha256": cutwater::assets::sha256(content.as_bytes()),
+                    })
+                })
+                .collect();
+            self.get(
+                &format!("/api/v4/projects/7/packages/{}/package_files", id + 1),
+                &Value::from(files).to_string(),
+            );
+        }
+    }
+
     pub fn pipeline(&mut self, commit: &str, status: &str) -> Mock {
         self.server
             .mock("GET", "/api/v4/projects/7/pipelines")
@@ -113,6 +174,12 @@ impl GitLab {
     /// A mock that answers every request of `method` to `path` and keeps
     /// the bodies.
     pub fn capture(&mut self, method: &str, path: &str) -> (Mock, Bodies) {
+        self.capture_matching(method, path.into())
+    }
+
+    /// A mock that answers every request of `method` to a path that
+    /// `path` matches and keeps the bodies.
+    pub fn capture_matching(&mut self, method: &str, path: Matcher) -> (Mock, Bodies) {
         let bodies = Bodies::default();
         let kept = bodies.clone();
         let mock = self

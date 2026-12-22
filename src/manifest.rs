@@ -1,6 +1,6 @@
 //! The version manifest, `.cutwater/versions.toml`: the released version of
-//! every unit. Each unit's entry is one line, so that the commit that last
-//! changed it is the unit's release commit.
+//! every unit and the tag of its release. Each unit's entry is one line, so
+//! that the commit that last changed it is the unit's release commit.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -9,6 +9,8 @@ use anyhow::{Context, Result, bail};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::git::Git;
+
 /// The manifest file, relative to the repository root.
 pub const MANIFEST_FILE: &str = ".cutwater/versions.toml";
 
@@ -16,9 +18,19 @@ pub const MANIFEST_FILE: &str = ".cutwater/versions.toml";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entry {
     pub version: semver::Version,
-    /// Whether `init` took the version from the unit's files instead of a
-    /// release of the tool: it counts as released, but was never tagged.
-    pub seeded: bool,
+    /// The tag of the release, the unit's own or its fixed group's, under
+    /// which `publish` finds it whatever the configuration says since.
+    /// `None` for a seeded version, one that `init` recorded as released
+    /// before the tool released the unit, from its registry or, for a unit
+    /// that no registry takes, from the project's tags: it counts as
+    /// released, and the tool neither publishes nor tags it.
+    pub tag: Option<String>,
+}
+
+impl Entry {
+    pub fn seeded(version: semver::Version) -> Entry {
+        Entry { version, tag: None }
+    }
 }
 
 /// The released versions of the units, by unit name.
@@ -32,34 +44,62 @@ pub struct Manifest {
 #[serde(deny_unknown_fields)]
 #[schemars(
     title = "cutwater version manifest",
-    description = "The released version of every unit, in `.cutwater/versions.toml`. Only \
-                   `cutwater init` and `cutwater version` write it."
+    description = "The released version of every unit and the tag of its release, in \
+                   `.cutwater/versions.toml`. Only `cutwater init` and `cutwater version` write \
+                   it."
 )]
 struct File {
-    /// The released version of each unit, by unit name.
+    /// The release of each unit, by unit name.
     #[serde(default)]
     units: BTreeMap<String, FileEntry>,
 }
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
-#[serde(untagged)]
+#[serde(
+    untagged,
+    expecting = "the entry of a unit is `{ version = \"<version>\", tag = \"<tag>\" }`, the \
+                 unit's last release and its tag, or `{ version = \"<version>\", seeded = true }`, \
+                 a version released before cutwater released the unit"
+)]
 #[schemars(rename = "UnitEntry")]
 enum FileEntry {
-    /// The version the unit's last release published.
-    Released(String),
-    /// A version `init` took from the unit's files when the repository
-    /// adopted cutwater. It counts as released but was never tagged; the
-    /// unit's next release replaces the entry with an ordinary one.
+    /// The unit's last release.
+    Released(Released),
+    /// A version released before cutwater released the unit, which `init`
+    /// recorded: the one its registry lists, or, for a unit that no
+    /// registry takes, the highest one the project's tags name, and 0.0.0
+    /// where they name none. It counts as released, and cutwater neither
+    /// publishes nor tags it; the unit's next release replaces the entry.
     Seeded(Seeded),
 }
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-struct Seeded {
-    /// The version the unit's files declared.
+struct Released {
+    /// The version the release published.
     version: String,
+    /// The tag of the release, the unit's own or its fixed group's. It
+    /// stays as it is when the configuration gives later releases other
+    /// tags.
+    tag: String,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct Seeded {
+    /// The version released before.
+    version: String,
+    #[serde(deserialize_with = "only_true")]
     #[schemars(extend("const" = true))]
     seeded: bool,
+}
+
+fn only_true<'de, D: serde::Deserializer<'de>>(value: D) -> Result<bool, D::Error> {
+    if bool::deserialize(value)? {
+        Ok(true)
+    } else {
+        Err(serde::de::Error::custom("`seeded` is `true` or left out"))
+    }
 }
 
 impl Manifest {
@@ -75,29 +115,38 @@ impl Manifest {
         Self::parse(&text)
     }
 
+    /// The manifest of `commit`, empty where the commit has none. The inner
+    /// error says why its text is no manifest this version of the tool
+    /// reads; whoever compares with an earlier commit goes on without it,
+    /// as no later commit can mend that one.
+    pub fn at(git: &Git, commit: &str) -> Result<Result<Manifest>> {
+        Ok(match git.file_at(commit, MANIFEST_FILE)? {
+            Some(text) => Self::parse(&text),
+            None => Ok(Manifest::default()),
+        })
+    }
+
     pub fn parse(text: &str) -> Result<Manifest> {
         let file: File =
             toml::from_str(text).map_err(|err| anyhow::anyhow!("{MANIFEST_FILE}: {err}"))?;
         let mut units = BTreeMap::new();
         let mut problems = Vec::new();
         for (name, entry) in file.units {
-            let (version, seeded) = match entry {
-                FileEntry::Released(version) => (version, false),
-                FileEntry::Seeded(Seeded { version, seeded }) => {
-                    if !seeded {
-                        problems.push(format!(
-                            "unit `{name}`: `seeded = false`; write a released version as \
-                             `{} = \"{version}\"`",
-                            key(&name)
-                        ));
-                        continue;
-                    }
-                    (version, true)
-                }
+            let (version, tag) = match entry {
+                FileEntry::Released(Released { version, tag }) => (version, Some(tag)),
+                FileEntry::Seeded(Seeded { version, .. }) => (version, None),
             };
+            // Every tag template holds the version.
+            if let Some(tag) = tag.as_ref().filter(|tag| !tag.contains(&version)) {
+                problems.push(format!(
+                    "unit `{name}`: the tag `{tag}` is not that of a release at {version}, which \
+                     it does not name"
+                ));
+                continue;
+            }
             match semver::Version::parse(&version) {
                 Ok(version) => {
-                    units.insert(name, Entry { version, seeded });
+                    units.insert(name, Entry { version, tag });
                 }
                 Err(err) => problems.push(format!(
                     "unit `{name}`: `{version}` is not a semantic version: {err}"
@@ -118,19 +167,19 @@ impl Manifest {
     /// line per unit, ordered by name.
     pub fn render(&self) -> String {
         let mut text = String::from(
-            "# The released version of every unit. Only `cutwater init` and `cutwater version`\n\
-             # write this file.\n\n[units]\n",
+            "# The released version of every unit, and the tag of its release. Only `cutwater\n\
+             # init` and `cutwater version` write this file.\n\n[units]\n",
         );
         for (name, entry) in &self.units {
             let version = toml_edit::Value::from(entry.version.to_string());
-            if entry.seeded {
-                text.push_str(&format!(
-                    "{} = {{ version = {version}, seeded = true }}\n",
-                    key(name)
-                ));
-            } else {
-                text.push_str(&format!("{} = {version}\n", key(name)));
-            }
+            let release = match &entry.tag {
+                Some(tag) => format!("tag = {}", toml_edit::Value::from(tag)),
+                None => "seeded = true".to_string(),
+            };
+            text.push_str(&format!(
+                "{} = {{ version = {version}, {release} }}\n",
+                key(name)
+            ));
         }
         text
     }
@@ -164,29 +213,29 @@ mod tests {
     #[test]
     fn round_trip() {
         let mut manifest = Manifest::default();
-        for (name, v, seeded) in [
-            ("core", "1.4.2", false),
-            ("@acme/web", "2.0.0-beta.1", false),
-            ("odd \"name\"", "0.1.0", true),
-            ("api", "1.0.0", true),
+        for (name, v, tag) in [
+            ("core", "1.4.2", Some("core-v1.4.2")),
+            ("@acme/web", "2.0.0-beta.1", Some("web/2.0.0-beta.1")),
+            ("odd \"name\"", "0.1.0", None),
+            ("api", "1.0.0", None),
         ] {
             manifest.units.insert(
                 name.to_string(),
                 Entry {
                     version: version(v),
-                    seeded,
+                    tag: tag.map(str::to_string),
                 },
             );
         }
         let text = manifest.render();
         expect_test::expect![[r##"
-            # The released version of every unit. Only `cutwater init` and `cutwater version`
-            # write this file.
+            # The released version of every unit, and the tag of its release. Only `cutwater
+            # init` and `cutwater version` write this file.
 
             [units]
-            "@acme/web" = "2.0.0-beta.1"
+            "@acme/web" = { version = "2.0.0-beta.1", tag = "web/2.0.0-beta.1" }
             api = { version = "1.0.0", seeded = true }
-            core = "1.4.2"
+            core = { version = "1.4.2", tag = "core-v1.4.2" }
             'odd "name"' = { version = "0.1.0", seeded = true }
         "##]]
         .assert_eq(&text);
@@ -202,29 +251,37 @@ mod tests {
         );
     }
 
+    /// A release has its tag and a seeded version has none: no other entry
+    /// can be read, and the error says where it is and what one looks like.
     #[test]
     fn problems() {
-        let message = format!(
-            "{:#}",
-            Manifest::parse(
-                "[units]\napi = \"1.4\"\ncore = { version = \"1.0.0\", seeded = false }\n"
-            )
-            .unwrap_err()
-        );
+        let error = |text: &str| format!("{:#}", Manifest::parse(text).unwrap_err());
+        let message = error("[units]\napi = { version = \"1.4\", tag = \"v1.4\" }\n");
         assert!(
             message.contains("unit `api`: `1.4` is not a semantic version"),
             "{message}"
         );
+        let message = error("[units]\napi = { version = \"1.4.0\", tag = \"v1.3.0\" }\n");
         assert!(
-            message.contains("unit `core`: `seeded = false`"),
+            message.contains("unit `api`: the tag `v1.3.0` is not that of a release at 1.4.0"),
             "{message}"
         );
-        let message = format!(
-            "{:#}",
-            Manifest::parse("[units]\napi = { version = \"1.0.0\", tagged = true }\n").unwrap_err()
-        );
-        assert!(message.contains(MANIFEST_FILE), "{message}");
-        let message = format!("{:#}", Manifest::parse("units = 1\n").unwrap_err());
+        for entry in [
+            "\"1.0.0\"",
+            "{ version = \"1.0.0\" }",
+            "{ version = \"1.0.0\", seeded = false }",
+            "{ version = \"1.0.0\", tag = \"v1.0.0\", seeded = true }",
+            "{ version = \"1.0.0\", tagged = true }",
+        ] {
+            let message = error(&format!("[units]\napi = {entry}\n"));
+            assert!(
+                message.contains(MANIFEST_FILE)
+                    && message.contains("line 2")
+                    && message.contains("the entry of a unit is `{ version = \"<version>\", tag"),
+                "{entry}: {message}"
+            );
+        }
+        let message = error("units = 1\n");
         assert!(message.contains("line 1"), "{message}");
     }
 }

@@ -16,20 +16,22 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use serde::Serialize;
 
-use super::Repository;
 use super::check::disagreements;
+use super::{Repository, quoted};
 use crate::adapter::{
     AdapterKind, PublishCheckRequest, PublishOutcome, PublishRequest, PublishedRequest,
     ToolsRequest, UnitRef, VersionQuery, VersionWrite,
 };
-use crate::assets::{self, Asset};
+use crate::assets::{self, Asset, AssetPattern};
 use crate::changelog;
 use crate::cli::PublishArgs;
+use crate::config::{CONFIG_FILE, Config};
 use crate::forge::gitlab::{BotCommand, Connection, GitLab};
-use crate::forge::{CreateAccess, Forge, NewRelease, ReleaseLink};
+use crate::forge::{CreateAccess, Forge, NewRelease, Release, ReleaseLink};
 use crate::manifest::{MANIFEST_FILE, Manifest};
 use crate::plan;
-use crate::release_commit;
+use crate::release_commit::{self, Told};
+use crate::units;
 
 /// The access level that creating tags and releases needs.
 const DEVELOPER: u32 = 30;
@@ -52,7 +54,7 @@ pub fn run(args: &PublishArgs) -> Result<ExitCode> {
     super::check_pipeline("publish", &repo.config.default_branch)?;
     let output = Output { json: args.json };
     let mut run = Run::new(&repo, args.dry_run)?;
-    if run.released.is_empty() {
+    if run.released.is_empty() && run.older.is_empty() {
         output.say("No unit has a released version to publish.")?;
         return run.finish(&output);
     }
@@ -359,12 +361,13 @@ pub enum UnitState {
     /// This run published it.
     Published,
     /// It was published before: the registry lists it, or its tag and
-    /// release exist.
+    /// release exist, for a unit without a registry with its files.
     Present,
     /// The registry lacks it; a dry run would publish it.
     WouldPublish,
-    /// The registry lacks it, and only its release commit's pipeline
-    /// publishes it.
+    /// The registry lacks it, or, for a unit without a registry, its tag,
+    /// its release or a file of it is missing, and only its release
+    /// commit's pipeline publishes it.
     Missing,
     /// Publishing it failed.
     Failed,
@@ -373,6 +376,10 @@ pub enum UnitState {
     Blocked,
     /// Its registry could not say whether it holds it.
     Unknown,
+    /// It has no registry, so nothing publishes it: its release is its
+    /// tag, its GitLab release and its release assets, which this run
+    /// creates or completes.
+    NoRegistry,
 }
 
 #[derive(Debug, Serialize)]
@@ -409,12 +416,17 @@ pub enum TagState {
     Created,
     /// The tag existed; this run created its release.
     ReleaseCreated,
+    /// The tag existed, and its release lacked files of a unit without a
+    /// registry; this run uploaded or linked them.
+    ReleaseCompleted,
     /// The tag and its release existed.
     Present,
     /// A dry run would create the tag and its release.
     WouldCreate,
     /// A dry run would create the release of the existing tag.
     WouldCreateRelease,
+    /// A dry run would add the files the existing release lacks.
+    WouldCompleteRelease,
     /// Not every unit of the tag is in its registry, so it is not created
     /// yet.
     Incomplete,
@@ -428,25 +440,41 @@ struct Released {
     version: String,
     release_commit: String,
     owner: usize,
+    /// Whether no registry takes the unit, so that its tag, its release
+    /// and its files are all there is of its release.
+    no_registry: bool,
 }
 
-/// What a tag and its release stand for: one unit, or a fixed group.
+/// What a tag and its release stand for: one unit, or the members of a
+/// fixed group.
 struct Owner {
-    name: String,
-    group: bool,
+    /// The tag that the manifest records for the release of each member.
     tag: String,
     /// The members, in the order of publication.
     members: Vec<usize>,
     release_commit: String,
     /// The commit the tag points at, when it exists.
     tagged: Option<String>,
-    has_release: bool,
+    /// The release of the tag, when it exists.
+    release: Option<Release>,
 }
 
-impl Owner {
-    fn proven(&self) -> bool {
-        self.tagged.as_deref() == Some(self.release_commit.as_str()) && self.has_release
-    }
+/// What the configuration says of a unit's release assets.
+struct Declared {
+    patterns: Vec<String>,
+    /// The name of the unit's generic package.
+    package: String,
+}
+
+/// A file of a unit's release, which its release links.
+struct ReleaseFile {
+    name: String,
+    sha256: String,
+    /// Whether the generic package registry holds it already.
+    present: bool,
+    /// Where this checkout has it, relative to the repository root; `None`
+    /// for a file that an earlier run uploaded and this one did not build.
+    built: Option<String>,
 }
 
 /// A unit whose release commit is HEAD.
@@ -493,6 +521,11 @@ struct Run<'r> {
     timeout: Duration,
     released: Vec<Released>,
     owners: Vec<Owner>,
+    /// The units whose release commit the history does not tell, each with
+    /// its tag, which does: the commit held as their release commit is the
+    /// one before which it lies, until [`Run::find_older`] asks for the
+    /// tags. None of them is released by HEAD.
+    older: Vec<(String, Released)>,
     /// The units each unit depends on for publication.
     dependencies: BTreeMap<String, BTreeSet<String>>,
     /// The units of earlier releases whose registries lack their released
@@ -504,6 +537,9 @@ struct Run<'r> {
     work: Option<tempfile::TempDir>,
     record: Record,
     severity: Option<Severity>,
+    /// What the release of a unit without a registry lacks, where its tag
+    /// and release exist, by the unit's index.
+    incomplete: BTreeMap<usize, Vec<String>>,
 }
 
 impl<'r> Run<'r> {
@@ -529,7 +565,7 @@ impl<'r> Run<'r> {
         }
         let names: Vec<String> = order
             .iter()
-            .filter(|unit| manifest.get(unit).is_some_and(|entry| !entry.seeded))
+            .filter(|unit| manifest.get(unit).is_some_and(|entry| entry.tag.is_some()))
             .cloned()
             .collect();
         let mut run = Run {
@@ -539,6 +575,7 @@ impl<'r> Run<'r> {
             timeout: Duration::from_secs(repo.config.publish.registry_timeout),
             released: Vec::new(),
             owners: Vec::new(),
+            older: Vec::new(),
             dependencies,
             unavailable: BTreeMap::new(),
             versions: manifest
@@ -556,6 +593,7 @@ impl<'r> Run<'r> {
                 ..Record::default()
             },
             severity: None,
+            incomplete: BTreeMap::new(),
         };
         if names.is_empty() {
             return Ok(run);
@@ -574,67 +612,129 @@ impl<'r> Run<'r> {
                 disagreement.declared
             );
         }
-        let commits = release_commit::find(git, &repo.config.default_branch, &names)?;
+        let releases = release_commit::find(git, &repo.config.default_branch, &names)?;
         for name in &names {
             let unit = repo
                 .units
                 .get(name)
                 .with_context(|| format!("the released unit {name} is not configured"))?;
-            let version = manifest
+            let entry = manifest
                 .get(name)
-                .with_context(|| format!("the version manifest has no entry for {name}"))?
-                .version
-                .to_string();
-            let (owner_name, group, template) = match repo.units.group_of(name) {
-                Some(group) => (group.name.clone(), true, &group.tag),
-                None => (
-                    name.clone(),
-                    false,
-                    unit.tag
-                        .as_ref()
-                        .with_context(|| format!("the unit {name} has no tag template"))?,
-                ),
+                .with_context(|| format!("the version manifest has no entry for {name}"))?;
+            let tag = entry
+                .tag
+                .clone()
+                .with_context(|| format!("the version manifest has no tag for {name}"))?;
+            let (older, commit) = match releases.older.get(name) {
+                Some(before) => (true, before),
+                None => (false, &releases.commits[name]),
             };
-            let owner = match run
-                .owners
-                .iter()
-                .position(|owner| owner.group == group && owner.name == owner_name)
-            {
-                Some(owner) => owner,
-                None => {
-                    run.owners.push(Owner {
-                        tag: template.render(&owner_name, &version),
-                        name: owner_name,
-                        group,
-                        members: Vec::new(),
-                        release_commit: String::new(),
-                        tagged: None,
-                        has_release: false,
-                    });
-                    run.owners.len() - 1
-                }
-            };
-            run.owners[owner].members.push(run.released.len());
-            run.released.push(Released {
+            let released = Released {
                 name: name.clone(),
                 path: unit.path.clone(),
                 adapter: unit.adapter,
-                version,
-                release_commit: commits[name].clone(),
-                owner,
-            });
-        }
-        for index in 0..run.owners.len() {
-            let mut newest = String::new();
-            for &member in &run.owners[index].members {
-                let commit = &run.released[member].release_commit;
-                if newest.is_empty() || git.is_ancestor(&newest, commit)? {
-                    newest = commit.clone();
-                }
+                version: entry.version.to_string(),
+                release_commit: commit.clone(),
+                owner: 0,
+                no_registry: inspected.no_registry.contains(name),
+            };
+            if older {
+                run.older.push((tag, released));
+            } else {
+                run.add(tag, released)?;
             }
-            run.owners[index].release_commit = newest;
         }
         Ok(run)
+    }
+
+    /// Adds a unit, with its release commit, to what its tag stands for.
+    fn add(&mut self, tag: String, mut unit: Released) -> Result<()> {
+        let owner = match self.owners.iter().position(|owner| owner.tag == tag) {
+            Some(owner) => owner,
+            None => {
+                self.owners.push(Owner {
+                    tag,
+                    members: Vec::new(),
+                    release_commit: unit.release_commit.clone(),
+                    tagged: None,
+                    release: None,
+                });
+                self.owners.len() - 1
+            }
+        };
+        // The members of a group are released by one commit. Theirs differ
+        // where a later merge request edited the entry of one and restored
+        // it, in two commits, which `check` does not see.
+        let newest = &mut self.owners[owner].release_commit;
+        if *newest != unit.release_commit
+            && self.repo.git.is_ancestor(newest, &unit.release_commit)?
+        {
+            *newest = unit.release_commit.clone();
+        }
+        self.owners[owner].members.push(self.released.len());
+        unit.owner = owner;
+        self.released.push(unit);
+        Ok(())
+    }
+
+    /// Adds the units that were released before the manifest's history can
+    /// be read, each by the commit its tag points at. Without the tag
+    /// nothing tells the release, and a tag on a commit that cannot be the
+    /// release's, as [`release_commit::judge`] finds, fails.
+    fn find_older(&mut self, forge: &dyn Forge) -> Result<()> {
+        let mut tags: BTreeMap<String, Vec<Released>> = BTreeMap::new();
+        for (tag, unit) in std::mem::take(&mut self.older) {
+            tags.entry(tag).or_default().push(unit);
+        }
+        for (tag, units) in tags {
+            let before = units[0].release_commit.clone();
+            let members: Vec<String> = units.iter().map(|unit| unit.name.clone()).collect();
+            let names = quoted(&members);
+            let lies = format!(
+                "the release of {names} lies before the commit {before}, where this version of \
+                 cutwater cannot read {MANIFEST_FILE}, so its tag `{tag}` alone tells its commit"
+            );
+            let Some(tagged) = forge.tag(&tag)? else {
+                self.fail(
+                    Severity::Violation,
+                    format!(
+                        "{lies}, but the tag does not exist; retry the `publish` job in the \
+                         pipeline of the release commit, which creates it"
+                    ),
+                );
+                continue;
+            };
+            let branch = &self.repo.config.default_branch;
+            let told =
+                release_commit::judge(&self.repo.git, branch, &before, &tag, &tagged, &members)?;
+            let problem = match told {
+                Told::Release => None,
+                Told::Later => Some("comes later".to_string()),
+                Told::Other => Some(format!(
+                    "is not the commit that brought this release to `{branch}`"
+                )),
+            };
+            if let Some(problem) = problem {
+                self.fail(
+                    Severity::Violation,
+                    format!(
+                        "{lies}, but the tag points at {tagged}, which {problem}; tags are \
+                         never moved, so delete or rename it on GitLab if it is wrong"
+                    ),
+                );
+                continue;
+            }
+            for unit in units {
+                self.add(
+                    tag.clone(),
+                    Released {
+                        release_commit: tagged.clone(),
+                        ..unit
+                    },
+                )?;
+            }
+        }
+        Ok(())
     }
 
     fn fail(&mut self, severity: Severity, message: String) {
@@ -671,9 +771,13 @@ impl<'r> Run<'r> {
 
     fn publish(&mut self, forge: &dyn Forge, clock: &dyn Clock, output: &Output) -> Result<()> {
         output.say(&format!("Publishing from {}.", self.head))?;
+        self.find_older(forge)?;
         for owner in &mut self.owners {
             owner.tagged = forge.tag(&owner.tag)?;
-            owner.has_release = owner.tagged.is_some() && forge.has_release(&owner.tag)?;
+            owner.release = match owner.tagged {
+                Some(_) => forge.release(&owner.tag)?,
+                None => None,
+            };
         }
         let mut own = Vec::new();
         let mut earlier = Vec::new();
@@ -697,7 +801,7 @@ impl<'r> Run<'r> {
                 "the tag `{}` points at {tagged}, but the release commit of {} is {}; tags are \
                  never moved, so delete or rename the tag `{}` on GitLab if it is wrong",
                 owner.tag,
-                describe(owner),
+                quoted(self.member_names(index)),
                 owner.release_commit,
                 owner.tag
             );
@@ -717,12 +821,19 @@ impl<'r> Run<'r> {
     fn check_earlier(&mut self, forge: &dyn Forge, earlier: &[usize]) -> Result<()> {
         let mut asked = Vec::new();
         for &owner in earlier {
-            if self.owners[owner].proven() {
-                for member in self.owners[owner].members.clone() {
+            let proven = self.proven(forge, owner)?;
+            let members = self.owners[owner].members.clone();
+            // Files that a release lacks are those of single members: the
+            // tag and the release stand, and prove the others.
+            let stands = members
+                .iter()
+                .any(|member| self.incomplete.contains_key(member));
+            for member in members {
+                if proven || (stands && !self.incomplete.contains_key(&member)) {
                     self.push_unit(member, None, UnitState::Present, None);
+                } else {
+                    asked.push(member);
                 }
-            } else {
-                asked.extend(self.owners[owner].members.iter().copied());
             }
         }
         let answers = self.ask_registries(&asked)?;
@@ -749,53 +860,238 @@ impl<'r> Run<'r> {
             let finished = pipeline.as_ref().is_none_or(|pipeline| pipeline.finished());
             let label = format!("`{}` {}", unit.name, unit.version);
             let tag = self.owners[unit.owner].tag.clone();
-            let (state, registry) = match answer {
+            // What lacks the release: a registry, or, for a unit that has
+            // none, GitLab itself.
+            let (registry, missing, not_yet) = match answer {
+                Answer::NoRegistry => match self.incomplete.get(&member) {
+                    Some(lacks) => {
+                        let release = format!(
+                            "{label} has no registry, and its release `{tag}` is incomplete: {}",
+                            lacks.join("; ")
+                        );
+                        (None, release.clone(), release)
+                    }
+                    None => {
+                        let release = format!(
+                            "{label} has no registry, and the tag `{tag}` with a release that \
+                             links its files"
+                        );
+                        (
+                            None,
+                            format!("{release} is missing"),
+                            format!("{release} is not there yet"),
+                        )
+                    }
+                },
                 Answer::Listed(registry) => {
                     self.warn(format!(
                         "{label} is published, but its release commit {commit} has no tag `{tag}` \
                          with a release yet; {retry}"
                     ));
-                    (UnitState::Present, registry)
-                }
-                Answer::Unlisted(registry) if finished => {
-                    self.fail(
-                        Severity::Violation,
-                        format!(
-                            "{label} is missing from {registry}, although the pipeline of its \
-                             release commit {commit} finished; {retry}"
-                        ),
-                    );
-                    (UnitState::Missing, registry)
+                    self.push_unit(member, Some(registry), UnitState::Present, None);
+                    continue;
                 }
                 Answer::Unlisted(registry) => {
-                    self.warn(format!(
-                        "{label} is not yet in {registry}; the pipeline of its release commit \
-                         {commit} still runs and publishes it. If it fails, {retry}"
-                    ));
-                    (UnitState::Missing, registry)
+                    let missing = format!("{label} is missing from {registry}");
+                    let not_yet = format!("{label} is not yet in {registry}");
+                    (Some(registry), missing, not_yet)
                 }
                 Answer::Unknown(registry, problem) | Answer::Unbuilt(registry, problem) => {
                     self.fail(
                         Severity::Trouble,
                         format!("cannot tell whether {registry} holds {label}: {problem}"),
                     );
-                    (UnitState::Unknown, registry)
-                }
-            };
-            let name = self.released[member].name.clone();
-            match state {
-                UnitState::Missing => {
-                    self.unavailable.insert(name, Earlier::Missing);
-                }
-                UnitState::Unknown => {
+                    let name = self.released[member].name.clone();
                     self.unavailable
                         .insert(name, Earlier::Unanswered(registry.clone()));
+                    self.push_unit(member, Some(registry), UnitState::Unknown, None);
+                    continue;
                 }
-                _ => {}
+            };
+            if finished {
+                self.fail(
+                    Severity::Violation,
+                    format!(
+                        "{missing}, although the pipeline of its release commit {commit} \
+                         finished; {retry}"
+                    ),
+                );
+            } else {
+                self.warn(format!(
+                    "{not_yet}; the pipeline of its release commit {commit} still runs and \
+                     publishes it. If it fails, {retry}"
+                ));
             }
-            self.push_unit(member, Some(registry), state, None);
+            // A unit of a later release waits for a registry to hold this
+            // one; nothing can depend on a unit that has none.
+            if registry.is_some() {
+                let name = self.released[member].name.clone();
+                self.unavailable.insert(name, Earlier::Missing);
+            }
+            self.push_unit(member, registry, UnitState::Missing, None);
         }
         Ok(())
+    }
+
+    /// What the configuration that the owner was released with says of the
+    /// release assets of `unit`: a finished release is what the pipeline of
+    /// its release commit made of them, whatever a later commit adds to the
+    /// patterns or calls the package. A configuration that did not list the
+    /// unit declared none. The error says why it cannot be read.
+    fn declared(&self, owner: &Owner, unit: &Released) -> Result<Result<Declared, String>> {
+        if owner.release_commit == self.head {
+            let unit =
+                self.repo.units.get(&unit.name).with_context(|| {
+                    format!("the released unit {} is not configured", unit.name)
+                })?;
+            return Ok(Ok(Declared {
+                patterns: unit.assets.clone(),
+                package: unit.registry_name.clone(),
+            }));
+        }
+        if self.repo.git.commit(&owner.release_commit)?.is_none() {
+            return Ok(Err("this clone does not hold the commit".to_string()));
+        }
+        let Some(text) = self.repo.git.file_at(&owner.release_commit, CONFIG_FILE)? else {
+            return Ok(Err(format!("{CONFIG_FILE} is missing there")));
+        };
+        Ok(Config::parse(&text)
+            .map(|config| {
+                let listed = config.listed(&unit.name);
+                Declared {
+                    patterns: listed
+                        .and_then(|listed| listed.assets.clone())
+                        .unwrap_or_default(),
+                    package: listed
+                        .and_then(|listed| listed.registry_name.clone())
+                        .unwrap_or_else(|| units::registry_name(&unit.name)),
+                }
+            })
+            .map_err(|problem| format!("{problem:#}")))
+    }
+
+    /// Whether the owner's tag, on its release commit, and the tag's
+    /// release prove its publication. For a member that has no registry
+    /// they are all there is, so the release must also link every file of
+    /// its asset patterns that its generic package holds, which must hold
+    /// one for each pattern; what a release lacks of that is kept for the
+    /// report.
+    ///
+    /// Where the configuration of the release commit cannot be read, as by
+    /// a version of the tool that dropped a setting it has, its files are
+    /// not judged, and a warning says so: no later commit can mend it, so
+    /// to fail would fail every pipeline until the unit's next release, and
+    /// today's configuration would judge the release by what it never
+    /// promised.
+    fn proven(&mut self, forge: &dyn Forge, owner: usize) -> Result<bool> {
+        let held = &self.owners[owner];
+        let Some(release) = &held.release else {
+            return Ok(false);
+        };
+        if held.tagged.as_deref() != Some(held.release_commit.as_str()) {
+            return Ok(false);
+        }
+        let mut incomplete = Vec::new();
+        let mut unjudged = Vec::new();
+        for &member in &held.members {
+            let unit = &self.released[member];
+            if !unit.no_registry {
+                continue;
+            }
+            let judged = match self.declared(held, unit)? {
+                Ok(declared) if declared.patterns.is_empty() => continue,
+                Ok(Declared { patterns, package }) => {
+                    let files: Vec<(String, String)> = forge
+                        .package_files(&package, &unit.version)?
+                        .into_iter()
+                        .map(|file| {
+                            let url = forge.package_file_url(&package, &unit.version, &file.name);
+                            (file.name, url)
+                        })
+                        .collect();
+                    assets::lacking(&patterns, &unit.version, release, &files)
+                        .map(|lacking| (lacking, package))
+                }
+                Err(problem) => Err(problem),
+            };
+            let (lacking, package) = match judged {
+                Ok(judged) => judged,
+                Err(problem) => {
+                    unjudged.push(format!(
+                        "the files of `{}` {} are not compared with its release `{}`, because the \
+                         configuration of its release commit {} cannot be read: {problem}",
+                        unit.name, unit.version, held.tag, held.release_commit
+                    ));
+                    continue;
+                }
+            };
+            if !lacking.unlinked.is_empty() {
+                incomplete.push((
+                    member,
+                    format!(
+                        "it does not link {}, which the generic package `{package}` {} holds",
+                        quoted(&lacking.unlinked),
+                        unit.version
+                    ),
+                ));
+            }
+            if !lacking.unmatched.is_empty() {
+                incomplete.push((
+                    member,
+                    format!(
+                        "the generic package `{package}` {} holds no file for {}",
+                        unit.version,
+                        quoted(&lacking.unmatched)
+                    ),
+                ));
+            }
+        }
+        for warning in unjudged {
+            self.warn(warning);
+        }
+        let proven = incomplete.is_empty();
+        for (member, lack) in incomplete {
+            self.incomplete.entry(member).or_default().push(lack);
+        }
+        Ok(proven)
+    }
+
+    /// How the files that this checkout has for the asset patterns of the
+    /// owner's members without a registry compare with those of a release
+    /// that is [proven](Self::proven): whether the generic package lacks
+    /// one of them, and the names of those it holds with other content. A
+    /// checkout without the files, as in a pipeline that builds none, shows
+    /// nothing more than the release does.
+    fn rebuilt(&self, forge: &dyn Forge, owner: usize) -> Result<(bool, Vec<String>)> {
+        let (mut missing, mut differing) = (false, Vec::new());
+        for &member in &self.owners[owner].members {
+            let released = &self.released[member];
+            if !released.no_registry {
+                continue;
+            }
+            let Some(unit) = self.repo.units.get(&released.name) else {
+                continue;
+            };
+            let Ok(found) = assets::resolve(self.repo.git.root(), unit, &released.version) else {
+                continue;
+            };
+            if found.is_empty() {
+                continue;
+            }
+            let held = forge.package_files(&unit.registry_name, &released.version)?;
+            for asset in found {
+                let mut same_name = held
+                    .iter()
+                    .filter(|file| file.name == asset.name)
+                    .peekable();
+                if same_name.peek().is_none() {
+                    missing = true;
+                } else if !same_name.any(|file| file.sha256 == asset.sha256) {
+                    differing.push(asset.path);
+                }
+            }
+        }
+        Ok((missing, differing))
     }
 
     /// Publishes, uploads and tags the releases of this pipeline's commit.
@@ -808,7 +1104,27 @@ impl<'r> Run<'r> {
     ) -> Result<()> {
         let mut open = Vec::new();
         for &owner in own {
-            if self.owners[owner].proven() {
+            // A release that lacks a file of this checkout goes the way of a
+            // half-published one, which completes it. One that is complete
+            // stays as it is, also where the files were built again to
+            // other bytes: nothing of it is missing or replaced.
+            let complete = self.proven(forge, owner)?;
+            let (missing, differing) = if complete {
+                self.rebuilt(forge, owner)?
+            } else {
+                (true, Vec::new())
+            };
+            if !missing {
+                if !differing.is_empty() {
+                    self.warn(format!(
+                        "the release `{}` is complete: its tag, its release and every file of \
+                         it are published. The files built now differ from the published ones \
+                         ({}); a published file is never replaced, so the release stays as it \
+                         is",
+                        self.owners[owner].tag,
+                        differing.join(", ")
+                    ));
+                }
                 for member in self.owners[owner].members.clone() {
                     self.push_unit(member, None, UnitState::Present, None);
                 }
@@ -846,7 +1162,7 @@ impl<'r> Run<'r> {
                 Err(err) => self.fail(Severity::Violation, format!("{err:#}")),
             }
         }
-        let mut uploads: BTreeMap<usize, Vec<(Asset, bool)>> = BTreeMap::new();
+        let mut uploads: BTreeMap<usize, Vec<ReleaseFile>> = BTreeMap::new();
         for &member in &members {
             match self.check_assets(forge, member) {
                 Ok(assets) => {
@@ -861,7 +1177,7 @@ impl<'r> Run<'r> {
             let mut named: BTreeMap<&str, &str> = BTreeMap::new();
             let mut clashes = Vec::new();
             for &member in &self.owners[owner].members {
-                for (asset, _) in uploads.get(&member).into_iter().flatten() {
+                for asset in uploads.get(&member).into_iter().flatten() {
                     let unit = self.released[member].name.as_str();
                     if let Some(other) = named.insert(&asset.name, unit) {
                         clashes.push(format!(
@@ -869,6 +1185,40 @@ impl<'r> Run<'r> {
                              but the release `{}` links each file under its name; rename one",
                             asset.name, self.owners[owner].tag
                         ));
+                    }
+                }
+            }
+            // A release that exists is completed with the files it lacks;
+            // a link of a file's name that leads elsewhere is another file.
+            if let Some(release) = &self.owners[owner].release {
+                for &member in &self.owners[owner].members {
+                    let released = &self.released[member];
+                    let Some(unit) = self.repo.units.get(&released.name) else {
+                        continue;
+                    };
+                    for asset in uploads.get(&member).into_iter().flatten() {
+                        let url = forge.package_file_url(
+                            &unit.registry_name,
+                            &released.version,
+                            &asset.name,
+                        );
+                        if let Some(held) = release
+                            .links
+                            .iter()
+                            .find(|held| held.name == asset.name && held.url != url)
+                        {
+                            clashes.push(format!(
+                                "the release `{}` links `{}` to {}, not to the file of the \
+                                 generic package registry that `{}` {} publishes, {url}; a \
+                                 published file is never replaced, so delete that link on \
+                                 GitLab if it is wrong",
+                                self.owners[owner].tag,
+                                asset.name,
+                                held.url,
+                                released.name,
+                                released.version
+                            ));
+                        }
                     }
                 }
             }
@@ -887,10 +1237,14 @@ impl<'r> Run<'r> {
             let own_commit = self.released[member].release_commit == self.head;
             let unit = &self.released[member];
             let state = match answer {
+                Answer::NoRegistry => (UnitState::NoRegistry, None, None),
                 Answer::Listed(registry) => (UnitState::Present, Some(registry), None),
                 Answer::Unlisted(registry) if own_commit => {
                     (UnitState::WouldPublish, Some(registry), None)
                 }
+                // A member whose entry stayed as its release wrote it,
+                // while HEAD restored that of another: this checkout may
+                // hold later work than the release.
                 Answer::Unlisted(registry) => {
                     let message = format!(
                         "`{}` {} is missing from {registry}, but only the pipeline of its \
@@ -1248,7 +1602,10 @@ impl<'r> Run<'r> {
                 .filter(|member| {
                     !matches!(
                         states[member].0,
-                        UnitState::Published | UnitState::Present | UnitState::WouldPublish
+                        UnitState::Published
+                            | UnitState::Present
+                            | UnitState::WouldPublish
+                            | UnitState::NoRegistry
                     )
                 })
                 .collect();
@@ -1403,6 +1760,9 @@ impl<'r> Run<'r> {
                             listing.listed.insert(member, registry);
                             continue;
                         }
+                        // Nothing lists a unit without a registry, and
+                        // nothing published here is one.
+                        Answer::NoRegistry => continue,
                         Answer::Unlisted(_) => {}
                         Answer::Unknown(_, problem) | Answer::Unbuilt(_, problem) => {
                             problems.insert(member, problem);
@@ -1477,15 +1837,56 @@ impl<'r> Run<'r> {
         (what, advice)
     }
 
-    /// Uploads the owner's missing assets and creates its tag and release.
+    /// Uploads the owner's missing assets and creates its tag and release,
+    /// or adds to its release the links it lacks.
     fn tag(
         &mut self,
         forge: &dyn Forge,
         output: &Output,
         owner: usize,
         notes: &str,
-        uploads: &BTreeMap<usize, Vec<(Asset, bool)>>,
+        uploads: &BTreeMap<usize, Vec<ReleaseFile>>,
     ) -> Result<()> {
+        let linked = |name: &str| {
+            self.owners[owner]
+                .release
+                .as_ref()
+                .is_some_and(|release| release.links.iter().any(|held| held.name == name))
+        };
+        // What an existing release lacks: the files to upload or to link.
+        let lacks: Vec<String> = self.owners[owner]
+            .members
+            .iter()
+            .flat_map(|member| &uploads[member])
+            .filter(|asset| !asset.present || !linked(&asset.name))
+            .map(|asset| asset.name.clone())
+            .collect();
+        let mut leftovers = Vec::new();
+        // What an earlier run left behind belongs to the release, or later
+        // pipelines would miss it, but nothing built now accounts for it.
+        for &member in &self.owners[owner].members {
+            let left: Vec<String> = uploads[&member]
+                .iter()
+                .filter(|asset| asset.built.is_none() && !linked(&asset.name))
+                .map(|asset| asset.name.clone())
+                .collect();
+            if !left.is_empty() {
+                let unit = &self.released[member];
+                leftovers.push(format!(
+                    "the release `{}` {} {}, which an earlier run uploaded for `{}` {} and this \
+                     one did not build: a file built now that covers the others, such as a list \
+                     of checksums, does not name it",
+                    self.owners[owner].tag,
+                    if self.dry_run { "would link" } else { "links" },
+                    quoted(&left),
+                    unit.name,
+                    unit.version
+                ));
+            }
+        }
+        for leftover in leftovers {
+            self.warn(leftover);
+        }
         let mut links = Vec::new();
         for &member in &self.owners[owner].members.clone() {
             let unit = self
@@ -1500,27 +1901,23 @@ impl<'r> Run<'r> {
                 })?;
             let package = unit.registry_name.clone();
             let version = self.released[member].version.clone();
-            for (asset, present) in &uploads[&member] {
+            for asset in &uploads[&member] {
                 let url = forge.package_file_url(&package, &version, &asset.name);
-                let state = if *present {
-                    AssetState::Present
-                } else if self.dry_run {
-                    AssetState::WouldUpload
-                } else {
-                    let content = std::fs::read(self.repo.git.root().join(&asset.path))
-                        .with_context(|| format!("cannot read the release asset {}", asset.path))?;
-                    if assets::sha256(&content) != asset.sha256 {
-                        anyhow::bail!(
-                            "the release asset {} changed while `publish` ran",
-                            asset.path
-                        );
+                let state = match &asset.built {
+                    Some(path) if !asset.present && !self.dry_run => {
+                        let content = std::fs::read(self.repo.git.root().join(path))
+                            .with_context(|| format!("cannot read the release asset {path}"))?;
+                        if assets::sha256(&content) != asset.sha256 {
+                            anyhow::bail!("the release asset {path} changed while `publish` ran");
+                        }
+                        forge.upload_package_file(&package, &version, &asset.name, &content)?;
+                        output.say(&format!(
+                            "Uploaded {path} to the generic package `{package}` {version}."
+                        ))?;
+                        AssetState::Uploaded
                     }
-                    forge.upload_package_file(&package, &version, &asset.name, &content)?;
-                    output.say(&format!(
-                        "Uploaded {} to the generic package `{package}` {version}.",
-                        asset.path
-                    ))?;
-                    AssetState::Uploaded
+                    Some(_) if !asset.present => AssetState::WouldUpload,
+                    _ => AssetState::Present,
                 };
                 links.push(ReleaseLink {
                     name: asset.name.clone(),
@@ -1541,10 +1938,21 @@ impl<'r> Run<'r> {
         let owner_ref = &self.owners[owner];
         let tag = owner_ref.tag.clone();
         let exists = owner_ref.tagged.is_some();
-        let state = match (exists, self.dry_run) {
-            (false, true) => TagState::WouldCreate,
-            (true, true) => TagState::WouldCreateRelease,
-            (exists, false) => {
+        let state = match (&owner_ref.release, exists, self.dry_run) {
+            (Some(_), ..) if lacks.is_empty() => TagState::Present,
+            // The release exists and lacks files: it gets their links.
+            (Some(_), _, true) => TagState::WouldCompleteRelease,
+            (Some(release), _, false) => {
+                for link in &links {
+                    if !release.links.iter().any(|held| held.name == link.name) {
+                        forge.add_release_link(&tag, link)?;
+                    }
+                }
+                TagState::ReleaseCompleted
+            }
+            (None, false, true) => TagState::WouldCreate,
+            (None, true, true) => TagState::WouldCreateRelease,
+            (None, exists, false) => {
                 forge.create_release(&NewRelease {
                     tag: &tag,
                     commit: &self.head,
@@ -1564,7 +1972,16 @@ impl<'r> Run<'r> {
                 format!("Would tag {} as `{tag}` and create its release.", self.head)
             }
             TagState::WouldCreateRelease => format!("Would create the release of `{tag}`."),
+            TagState::WouldCompleteRelease => format!(
+                "Would add the files that the release of `{tag}` lacks: {}.",
+                quoted(&lacks)
+            ),
             TagState::ReleaseCreated => format!("Created the release of the existing tag `{tag}`."),
+            TagState::ReleaseCompleted => format!(
+                "Added the files that the release of `{tag}` lacked: {}.",
+                quoted(&lacks)
+            ),
+            TagState::Present => format!("The release of `{tag}` has its files already."),
             _ => format!("Tagged {} as `{tag}` and created its release.", self.head),
         })?;
         self.record.tags.push(TagRecord {
@@ -1617,11 +2034,16 @@ impl<'r> Run<'r> {
         Ok(self.work.insert(work).path().to_path_buf())
     }
 
-    /// Asks each unit's registry whether it holds the unit's version; for
-    /// the units whose release commit is HEAD, with the run's directory, in
+    /// Asks each unit's registry whether it holds the unit's version, but
+    /// none about a unit that has no registry; for the units whose release
+    /// commit is HEAD, with the run's directory, in
     /// which an adapter may build what their publication uploads.
     fn ask_registries(&mut self, members: &[usize]) -> Result<Vec<Answer>> {
-        let mut answers: BTreeMap<usize, Answer> = BTreeMap::new();
+        let mut answers: BTreeMap<usize, Answer> = members
+            .iter()
+            .filter(|&&member| self.released[member].no_registry)
+            .map(|&member| (member, Answer::NoRegistry))
+            .collect();
         for (kind, own) in AdapterKind::ALL
             .into_iter()
             .flat_map(|kind| [(kind, true), (kind, false)])
@@ -1631,7 +2053,9 @@ impl<'r> Run<'r> {
                 .copied()
                 .filter(|&member| {
                     let unit = &self.released[member];
-                    unit.adapter == kind && (unit.release_commit == self.head) == own
+                    !unit.no_registry
+                        && unit.adapter == kind
+                        && (unit.release_commit == self.head) == own
                 })
                 .collect();
             if asked.is_empty() {
@@ -1880,7 +2304,7 @@ impl<'r> Run<'r> {
         let sections: Vec<String> = changelog::shared(entries)
             .into_iter()
             .map(|(names, entry)| {
-                if owner.group {
+                if owner.members.len() > 1 {
                     format!("## {}\n\n{entry}", names.join(", "))
                 } else {
                     entry
@@ -1890,10 +2314,12 @@ impl<'r> Run<'r> {
         Ok(sections.join("\n\n"))
     }
 
-    /// The unit's release assets, each with whether the generic package
-    /// registry holds it already; fails for a file it holds with another
-    /// checksum.
-    fn check_assets(&self, forge: &dyn Forge, member: usize) -> Result<Vec<(Asset, bool)>> {
+    /// The files of the unit's release: those this checkout has for its
+    /// asset patterns, and, for a unit without a registry, those of the
+    /// patterns that an earlier run uploaded and this one did not build,
+    /// which a later pipeline would miss in the release. Fails for a file
+    /// that the generic package registry holds with another checksum.
+    fn check_assets(&self, forge: &dyn Forge, member: usize) -> Result<Vec<ReleaseFile>> {
         let released = &self.released[member];
         let unit =
             self.repo.units.get(&released.name).with_context(|| {
@@ -1905,25 +2331,65 @@ impl<'r> Run<'r> {
         let found = assets::resolve(self.repo.git.root(), unit, &released.version)?;
         let existing = forge.package_files(&unit.registry_name, &released.version)?;
         let mut checked = Vec::new();
-        for asset in found {
-            let same_name: Vec<_> = existing
-                .iter()
-                .filter(|file| file.name == asset.name)
-                .collect();
-            if let Some(other) = same_name.iter().find(|file| file.sha256 != asset.sha256) {
+        for Asset { path, name, sha256 } in found {
+            let same_name: Vec<_> = existing.iter().filter(|file| file.name == name).collect();
+            if let Some(other) = same_name.iter().find(|file| file.sha256 != sha256) {
+                let package = format!(
+                    "the generic package `{}` {}",
+                    unit.registry_name, released.version
+                );
+                let owner = &self.owners[released.owner];
+                let way_out = if owner.release.is_none() {
+                    // Files that no release links are nobody's yet.
+                    format!(
+                        "The release `{}` does not exist yet: to release the files built now, \
+                         delete {package} by hand, in the project's package registry on GitLab, \
+                         and run the job again, which uploads them",
+                        owner.tag
+                    )
+                } else {
+                    let lacks = self
+                        .incomplete
+                        .get(&member)
+                        .map(|lacks| format!(" ({})", lacks.join("; ")))
+                        .unwrap_or_default();
+                    format!(
+                        "The release `{}` is out, so leave its files as they are. To complete \
+                         it{lacks}, run the job again with the files it was built from, or link \
+                         on GitLab, under its name, a file that the package holds and the release \
+                         lacks; delete from the package only a file that is none of the release's",
+                        owner.tag
+                    )
+                };
                 anyhow::bail!(
-                    "the generic package `{}` {} holds `{}` with the checksum {}, but {} has \
-                     {}; a published file is never replaced",
-                    unit.registry_name,
-                    released.version,
-                    asset.name,
-                    other.sha256,
-                    asset.path,
-                    asset.sha256
+                    "{package} holds `{name}` with the checksum {}, but {path} has {sha256}; a \
+                     published file is never replaced. {way_out}",
+                    other.sha256
                 );
             }
-            let present = !same_name.is_empty();
-            checked.push((asset, present));
+            checked.push(ReleaseFile {
+                present: !same_name.is_empty(),
+                name,
+                sha256,
+                built: Some(path),
+            });
+        }
+        if released.no_registry {
+            for written in &unit.assets {
+                let pattern = AssetPattern::new(written, &released.version).map_err(|problem| {
+                    anyhow::anyhow!("the asset pattern `{written}`: {problem}")
+                })?;
+                for file in existing.iter().filter(|file| pattern.names(&file.name)) {
+                    if !checked.iter().any(|known| known.name == file.name) {
+                        checked.push(ReleaseFile {
+                            name: file.name.clone(),
+                            sha256: file.sha256.clone(),
+                            present: true,
+                            built: None,
+                        });
+                    }
+                }
+            }
         }
         Ok(checked)
     }
@@ -2023,6 +2489,8 @@ enum Answer {
     /// The registry was not asked, because the unit's release build, which
     /// tells the files to ask for, failed, with the failure.
     Unbuilt(String, String),
+    /// The unit has no registry, so none was asked: nothing publishes it.
+    NoRegistry,
 }
 
 /// Why the earlier release of a unit holds back the units that depend on
@@ -2124,14 +2592,6 @@ impl Left {
                 "{label} was not published, as the job's timeout was less than five minutes away"
             ),
         }
-    }
-}
-
-fn describe(owner: &Owner) -> String {
-    if owner.group {
-        format!("fixed group `{}`", owner.name)
-    } else {
-        format!("`{}`", owner.name)
     }
 }
 

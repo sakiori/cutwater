@@ -5,7 +5,7 @@ mod common;
 
 use std::sync::{Arc, Mutex};
 
-use common::Repo;
+use common::{Repo, released};
 use mockito::{Matcher, Mock, Server, ServerGuard};
 use predicates::prelude::*;
 use predicates::str::contains;
@@ -16,7 +16,9 @@ const RELEASE_BRANCH: &str = "/api/v4/projects/7/repository/branches/cutwater%2F
 /// A single npm package `api` at 1.4.2 with a pending minor changeset,
 /// committed on `main`.
 fn package() -> Repo {
-    package_with("[npm]\ndiscover = true\n\n[gitlab]\nmerge-queue = [\"merge-bot\"]\n")
+    package_with(
+        "[npm]\ndiscover = true\ntag = \"{unit}-v{version}\"\n\n[gitlab]\nmerge-queue = [\"merge-bot\"]\n",
+    )
 }
 
 /// [`package`] with `config` as the configuration.
@@ -24,7 +26,7 @@ fn package_with(config: &str) -> Repo {
     Repo::with(
         config,
         &[
-            (".cutwater/versions.toml", "[units]\napi = \"1.4.2\"\n"),
+            (".cutwater/versions.toml", &released(&[("api", "1.4.2")])),
             (
                 "package.json",
                 "{\n  \"name\": \"api\",\n  \"version\": \"1.4.2\"\n}\n",
@@ -328,6 +330,77 @@ fn git_variables_pointing_elsewhere_are_ignored() {
     }
 }
 
+/// `mr` in a `pre-commit` hook, which git gives the index of the commit it
+/// is making: the scratch working tree leaves that index alone.
+#[test]
+fn mr_in_a_pre_commit_hook_leaves_the_commit_alone() {
+    let repo = package();
+    repo.write("notes.txt", "before\n");
+    let tip = repo.commit("Add notes");
+    let mut gitlab = GitLab::new("ff");
+    gitlab.tip(&tip);
+    gitlab.merge_requests("[]");
+    gitlab.no_release_branch();
+    gitlab.capture(
+        "POST",
+        "/api/v4/projects/7/repository/commits",
+        r#"{"id": "1111111111111111111111111111111111111111"}"#,
+    );
+    gitlab.capture(
+        "POST",
+        "/api/v4/projects/7/merge_requests",
+        &merge_request(5, ""),
+    );
+    repo.pre_commit(&format!(
+        "CI_SERVER_URL='{}' CI_PROJECT_ID=7 CUTWATER_GITLAB_TOKEN='{TOKEN}' \"$CUTWATER\" mr",
+        gitlab.url()
+    ));
+    repo.write("notes.txt", "after\n");
+    repo.git(&["commit", "--quiet", "--all", "--message", "Edit the notes"]);
+    assert_eq!(
+        repo.git(&["diff", "--name-status", "HEAD~1", "HEAD"]),
+        "M\tnotes.txt"
+    );
+    assert_eq!(repo.git(&["show", "HEAD:notes.txt"]), "after");
+    assert_eq!(repo.git(&["status", "--porcelain"]), "");
+}
+
+/// The scratch working tree holds every file of the tip, also where the
+/// clone's own working tree is a sparse one and lacks some, and where `mr`
+/// runs in a linked working tree of such a clone; and no hook of the clone
+/// runs for it.
+#[test]
+fn scratch_tree_is_complete_and_runs_no_hook() {
+    let repo = package();
+    let tip = repo.git(&["rev-parse", "HEAD"]);
+    let linked = tempfile::tempdir().unwrap();
+    let linked = linked.path().join("linked");
+    repo.git(&["worktree", "add", "--detach", linked.to_str().unwrap()]);
+    repo.git(&["config", "core.sparseCheckout", "true"]);
+    std::fs::create_dir_all(repo.path().join(".git/info")).unwrap();
+    repo.write(".git/info/sparse-checkout", "/.cutwater/\n/.changeset/\n");
+    repo.git(&["read-tree", "-m", "-u", "HEAD"]);
+    assert!(!repo.path().join("package.json").exists());
+    let hook = repo.path().join(".git/hooks/post-checkout");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    std::fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
+    std::fs::set_permissions(&hook, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    for dir in [repo.path(), linked.as_path()] {
+        let mut gitlab = GitLab::new("ff");
+        gitlab.tip(&tip);
+        gitlab.merge_requests("[]");
+        gitlab.no_release_branch();
+        let mut cmd = repo.cutwater_in(dir);
+        cmd.args(["mr", "--dry-run"])
+            .env("CI_SERVER_URL", gitlab.url())
+            .env("CI_PROJECT_ID", "7")
+            .env("CUTWATER_GITLAB_TOKEN", TOKEN)
+            .assert()
+            .success()
+            .stdout(contains("  update package.json\n"));
+    }
+}
+
 /// Whether the installed git reads configuration from `GIT_CONFIG_COUNT`,
 /// which git 2.31 introduced.
 fn git_reads_config_count() -> bool {
@@ -473,7 +546,7 @@ fn release_commit(origin: &Repo, parent: &str, released: bool) -> String {
 #[test]
 fn identical_releases_of_a_group_are_described_once() {
     let repo = Repo::with(
-        "[npm]\ndiscover = true\n\n[[group]]\nname = \"ui-kit\"\nunits = [\"docs\", \"ui\", \"web\"]\n",
+        "[npm]\ndiscover = true\ntag = \"{unit}-v{version}\"\n\n[[group]]\nname = \"ui-kit\"\nunits = [\"docs\", \"ui\", \"web\"]\ntag = \"{group}-v{version}\"\n",
         &[
             (
                 "package.json",
@@ -481,7 +554,7 @@ fn identical_releases_of_a_group_are_described_once() {
             ),
             (
                 ".cutwater/versions.toml",
-                "[units]\ndocs = \"2.1.0\"\nui = \"2.1.0\"\nweb = \"2.1.0\"\n",
+                &released(&[("docs", "2.1.0"), ("ui", "2.1.0"), ("web", "2.1.0")]),
             ),
             (
                 "docs/package.json",
@@ -847,7 +920,9 @@ fn dry_run_writes_nothing() {
 /// runs before.
 #[test]
 fn git_receives_no_npm_token_once_the_configuration_is_read() {
-    let repo = package_with("[npm]\ndiscover = true\ntoken-variable = \"REGISTRY_TOKEN\"\n");
+    let repo = package_with(
+        "[npm]\ndiscover = true\ntag = \"{unit}-v{version}\"\ntoken-variable = \"REGISTRY_TOKEN\"\n",
+    );
     let tip = repo.git(&["rev-parse", "HEAD"]);
     let mut gitlab = GitLab::new("ff");
     gitlab.tip(&tip);

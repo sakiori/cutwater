@@ -4,7 +4,9 @@
 
 use anyhow::{Result, bail};
 
+use super::Repository;
 use crate::git::Git;
+use crate::manifest::{MANIFEST_FILE, Manifest};
 
 /// The merge request's diff base.
 const DIFF_BASE_VARIABLE: &str = "CI_MERGE_REQUEST_DIFF_BASE_SHA";
@@ -55,6 +57,54 @@ impl Base {
              {DIFF_BASE_VARIABLE}, or pass `--base <commit>`"
         )
     }
+}
+
+impl Base {
+    /// The version manifest of the base. Where this version of the tool
+    /// cannot read it, a warning says so and there is `None` to compare
+    /// with: the base stays as it is, and the merge request that mends the
+    /// manifest must be able to land. [`tags_exist`] then judges its
+    /// entries.
+    pub fn manifest(&self, git: &Git) -> Result<Option<Manifest>> {
+        Ok(match Manifest::at(git, &self.commit)? {
+            Ok(manifest) => Some(manifest),
+            Err(problem) => {
+                eprintln!(
+                    "warning: this version of cutwater cannot read {MANIFEST_FILE} in the base \
+                     commit {}, so its entries are compared with the project's tags instead: \
+                     {problem:#}",
+                    self.commit
+                );
+                None
+            }
+        })
+    }
+}
+
+/// Fails for each unit whose manifest entry records a tag that the project
+/// does not have, where nothing else tells whether the entry is right:
+/// `publish` could not find the release. `true` when all tags exist.
+pub fn tags_exist(repo: &Repository, manifest: &Manifest) -> Result<bool> {
+    let existing = repo.git.project_tags()?;
+    let missing: Vec<(&String, &String)> = manifest
+        .units
+        .iter()
+        .filter(|(unit, _)| repo.units.get(unit).is_some())
+        .filter_map(|(unit, entry)| Some((unit, entry.tag.as_ref()?)))
+        .filter(|(_, tag)| !existing.contains_key(*tag))
+        .collect();
+    if missing.is_empty() {
+        return Ok(true);
+    }
+    eprintln!("error: the project does not have the tags that {MANIFEST_FILE} records:");
+    for (unit, tag) in missing {
+        eprintln!("  {unit}: `{tag}`");
+    }
+    eprintln!(
+        "Record the tag that the unit's last release has. If the release is not tagged yet, let \
+         the pipeline of its release commit tag it first."
+    );
+    Ok(false)
 }
 
 fn merge_base(git: &Git, rev: &str, source: &str) -> Result<Base> {

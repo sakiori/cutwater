@@ -1,12 +1,13 @@
 mod common;
 
-use common::Repo;
+use common::{Repo, released};
 use predicates::prelude::*;
 use predicates::str::contains;
 
 const CONFIG: &str = r#"
 [npm]
 discover = true
+tag = "{unit}-v{version}"
 
 [[unit]]
 name = "@acme/api"
@@ -15,6 +16,7 @@ shipped = ["src/**", "package.json"]
 [[group]]
 name = "frontend"
 units = ["@acme/web", "@acme/ui"]
+tag = "{group}-v{version}"
 "#;
 
 /// A pnpm workspace on `main` with the units `@acme/api`, `@acme/web` and
@@ -368,12 +370,15 @@ fn missing_configuration() {
 
 #[test]
 fn unknown_setting() {
-    let repo = Repo::with("[npm]\ndiscover = true\nworkspace = \"pnpm\"\n", &[]);
+    let repo = Repo::with(
+        "[npm]\ndiscover = true\ntag = \"{unit}-v{version}\"\nworkspace = \"pnpm\"\n",
+        &[],
+    );
     repo.cutwater()
         .args(["check", "--base", "HEAD"])
         .assert()
         .code(2)
-        .stderr(contains("line 3").and(contains("unknown field `workspace`")));
+        .stderr(contains("line 4").and(contains("unknown field `workspace`")));
 }
 
 #[test]
@@ -383,7 +388,7 @@ fn change_to_a_nested_unit_ships_only_that_unit() {
     let listed_root = "[[unit]]\nname = \"app\"\nshipped = [\"src\", \"Cargo.toml\"]\n";
     for extra in ["", listed_root] {
         let repo = Repo::with(
-            &format!("[cargo]\ndiscover = true\n{extra}"),
+            &format!("[cargo]\ndiscover = true\ntag = \"{{unit}}-v{{version}}\"\n{extra}"),
             &[
                 (
                     "Cargo.toml",
@@ -427,7 +432,7 @@ fn change_to_a_nested_unit_ships_only_that_unit() {
 #[test]
 fn change_to_a_file_a_unit_is_built_from_needs_its_changeset() {
     let repo = Repo::with(
-        "[npm]\ndiscover = true\n\
+        "[npm]\ndiscover = true\ntag = \"{unit}-v{version}\"\n\
          [[unit]]\nname = \"@acme/node\"\n\
          built-from = [\"/crates/core/\", \"!/crates/core/benches/\", \"/.changeset/\"]\n",
         &[
@@ -649,7 +654,7 @@ fn version_edited_by_hand_disagrees_with_the_manifest() {
     repo.git(&["checkout", "--quiet", "main"]);
     repo.write(
         ".cutwater/versions.toml",
-        "[units]\n\"@acme/api\" = \"1.4.2\"\n\"@acme/ui\" = { version = \"2.1.0\", seeded = true }\n",
+        "[units]\n\"@acme/api\" = { version = \"1.4.2\", tag = \"@acme/api-v1.4.2\" }\n\"@acme/ui\" = { version = \"2.1.0\", seeded = true }\n",
     );
     repo.commit("record the released versions");
     repo.git(&["checkout", "--quiet", "-B", "feature"]);
@@ -683,8 +688,7 @@ fn version_edited_by_hand_disagrees_with_the_manifest() {
         .stderr(contains(disagreement));
 }
 
-const MANIFEST: &str =
-    "[units]\n\"@acme/api\" = \"1.4.2\"\n\"@acme/ui\" = \"2.1.0\"\n\"@acme/web\" = \"2.1.0\"\n";
+const MANIFEST: &str = "[units]\n\"@acme/api\" = { version = \"1.4.2\", tag = \"@acme/api-v1.4.2\" }\n\"@acme/ui\" = { version = \"2.1.0\", tag = \"@acme/ui-v2.1.0\" }\n\"@acme/web\" = { version = \"2.1.0\", tag = \"@acme/web-v2.1.0\" }\n";
 
 #[test]
 fn creating_the_manifest_passes_and_changing_it_fails() {
@@ -789,13 +793,13 @@ fn repository_checks_receive_the_units_and_the_plan() {
     let input = tempfile::tempdir().unwrap();
     let input_file = input.path().join("input.json");
     let config = format!(
-        "[npm]\ndiscover = true\n\n[[check]]\nname = \"record\"\ncommand = [\"sh\", \"-c\", \"cat > \\\"$0\\\"; echo 'no findings'\", \"{}\"]\nsteps = [\"check\", \"goal\"]\n\n[[check]]\nname = \"exports\"\ncommand = [\"sh\", \"-c\", \"echo 'api exports the removed module ./legacy'; exit 1\"]\nsteps = [\"check\"]\n",
+        "[npm]\ndiscover = true\ntag = \"{{unit}}-v{{version}}\"\n\n[[check]]\nname = \"record\"\ncommand = [\"sh\", \"-c\", \"cat > \\\"$0\\\"; echo 'no findings'\", \"{}\"]\nsteps = [\"check\", \"goal\"]\n\n[[check]]\nname = \"exports\"\ncommand = [\"sh\", \"-c\", \"echo 'api exports the removed module ./legacy'; exit 1\"]\nsteps = [\"check\"]\n",
         input_file.display()
     );
     let repo = Repo::with(
         &config,
         &[
-            (".cutwater/versions.toml", "[units]\napi = \"1.4.2\"\n"),
+            (".cutwater/versions.toml", &released(&[("api", "1.4.2")])),
             ("package.json", r#"{"name": "api", "version": "1.4.2"}"#),
         ],
     );
@@ -841,10 +845,14 @@ fn repository_checks_receive_the_units_and_the_plan() {
 /// the branch `feature`.
 fn maven_units(units: &common::maven::Units) -> Repo {
     let repo = Repo::with(
-        "[maven]\ndiscover = true\n",
+        "[maven]\ndiscover = true\ntag = \"{unit}-v{version}\"\n",
         &[(
             ".cutwater/versions.toml",
-            "[units]\nbilling = \"1.3.0\"\nledger = \"2.1.0\"\norders = \"0.4.0\"\n",
+            &released(&[
+                ("billing", "1.3.0"),
+                ("ledger", "2.1.0"),
+                ("orders", "0.4.0"),
+            ]),
         )],
     );
     units.write(&repo);
@@ -930,11 +938,11 @@ fn maven_revision_that_is_no_snapshot_of_a_semantic_version() {
 #[test]
 fn repository_checks_receive_no_registry_credentials() {
     let repo = Repo::with(
-        "[npm]\ndiscover = true\ntoken-variable = \"REGISTRY_TOKEN\"\n\n[[check]]\nname = \"environment\"\n\
+        "[npm]\ndiscover = true\ntag = \"{unit}-v{version}\"\ntoken-variable = \"REGISTRY_TOKEN\"\n\n[[check]]\nname = \"environment\"\n\
          command = [\"sh\", \"-c\", \"env | grep -E '^(REGISTRY_TOKEN|NPM_ID_TOKEN|SIGSTORE_ID_TOKEN|CRATES_IO_ID_TOKEN)=' && exit 1; echo clean\"]\n\
          steps = [\"check\"]\n",
         &[
-            (".cutwater/versions.toml", "[units]\napi = \"1.4.2\"\n"),
+            (".cutwater/versions.toml", &released(&[("api", "1.4.2")])),
             ("package.json", r#"{"name": "api", "version": "1.4.2"}"#),
         ],
     );

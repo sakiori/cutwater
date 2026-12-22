@@ -58,6 +58,7 @@ impl Adapter for Cargo {
         }
 
         let mut units = Vec::new();
+        let mut no_registry = Vec::new();
         for unit in &request.units {
             let workspace = workspaces
                 .iter()
@@ -68,6 +69,9 @@ impl Adapter for Cargo {
                         format!("unit `{}` is not a package of a Cargo workspace", unit.name),
                     )
                 })?;
+            if workspace.unpublished.contains(&unit.path) {
+                no_registry.push(unit.name.clone());
+            }
             let file = join(&unit.path, "Cargo.toml");
             let manifest = workspace.manifest(&file)?;
             let missing = || {
@@ -174,6 +178,7 @@ impl Adapter for Cargo {
             units,
             edges,
             problems: Vec::new(),
+            no_registry,
         })
     }
 
@@ -358,6 +363,8 @@ impl Adapter for Cargo {
     /// Packages the crates together with `cargo package`, which verifies
     /// each packaged crate by building it, so that crates of the release
     /// that depend on each other resolve the versions packaged with them.
+    /// A crate with `publish = false` is never packaged, so only its
+    /// version is checked.
     fn prepare(&self, request: &PrepareRequest) -> Result<Prepared, AdapterError> {
         if request.packages.is_empty() {
             return Ok(Prepared::default());
@@ -401,6 +408,7 @@ impl Adapter for Cargo {
         let mut command = std::process::Command::new("cargo");
         command.args(["package", "--locked"]).current_dir(root);
         let mut problems = Vec::new();
+        let mut packaged = Vec::new();
         for query in &request.packages {
             let package = package_of(root, &query.unit)?;
             if package.version.to_string() != query.version {
@@ -414,9 +422,12 @@ impl Adapter for Cargo {
                     ),
                 });
             }
-            command.args(["--package", &package.name]);
+            if !unpublished(&package) {
+                command.args(["--package", &package.name]);
+                packaged.push(query.unit.name.clone());
+            }
         }
-        if !problems.is_empty() {
+        if !problems.is_empty() || packaged.is_empty() {
             return Ok(Prepared { problems });
         }
         let output = run_tool(&mut command, "cargo", "Cargo.toml", "packaging crates")?;
@@ -425,11 +436,7 @@ impl Adapter for Cargo {
         }
         Ok(Prepared {
             problems: vec![PackageProblem {
-                units: request
-                    .packages
-                    .iter()
-                    .map(|query| query.unit.name.clone())
-                    .collect(),
+                units: packaged,
                 message: format!(
                     "`cargo package` failed: {}",
                     cargo_errors(&super::tool_message(&output))
@@ -850,6 +857,16 @@ mod crates_io {
     }
 }
 
+/// Whether the crate says `publish = false`, which cargo reports as an
+/// empty list of registries: no registry takes it, and a unit of it is
+/// released by its tag, its GitLab release and its release assets alone.
+fn unpublished(package: &cargo_metadata::Package) -> bool {
+    package
+        .publish
+        .as_ref()
+        .is_some_and(|registries| registries.is_empty())
+}
+
 /// The registry a crate is published to: the only one `publish` names, as
 /// `cargo publish` takes it, or `None` for the default one.
 fn registry_of(
@@ -993,6 +1010,8 @@ struct Workspace {
     root_manifest: String,
     /// The members' directories relative to the repository root.
     members: Vec<String>,
+    /// The directories of the members with `publish = false`.
+    unpublished: Vec<String>,
     manifests: HashMap<String, DocumentMut>,
 }
 
@@ -1017,13 +1036,18 @@ impl Workspace {
             manifest,
         )?;
         let mut members = Vec::new();
+        let mut unpublished_members = Vec::new();
         for package in metadata.workspace_packages() {
             let dir = package
                 .manifest_path
                 .parent()
                 .map(|dir| dir.as_std_path().to_path_buf())
                 .unwrap_or_default();
-            members.push(relative(root, &dir, manifest)?);
+            let dir = relative(root, &dir, manifest)?;
+            if unpublished(package) {
+                unpublished_members.push(dir.clone());
+            }
+            members.push(dir);
         }
         let mut manifests = HashMap::new();
         for file in members
@@ -1044,6 +1068,7 @@ impl Workspace {
         Ok(Workspace {
             root_manifest,
             members,
+            unpublished: unpublished_members,
             manifests,
         })
     }
@@ -1245,12 +1270,8 @@ fn discover(root: &Path, cargo: Option<&Path>) -> Result<Discovery, AdapterError
     let metadata = metadata(root, &manifest, cargo)?;
     let mut units = Vec::new();
     for package in metadata.workspace_packages() {
-        // Cargo reports `publish = false` as an empty list of registries.
-        if package
-            .publish
-            .as_ref()
-            .is_some_and(|registries| registries.is_empty())
-        {
+        // Such a crate is a unit only when it is listed by hand.
+        if unpublished(package) {
             continue;
         }
         let dir = package

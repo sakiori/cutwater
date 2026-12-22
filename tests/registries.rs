@@ -13,8 +13,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use common::Repo;
 use common::publish::{GitLab, TOKEN};
+use common::{Repo, released, released_as};
 use predicates::prelude::*;
 use predicates::str::contains;
 use serde_json::json;
@@ -265,7 +265,7 @@ fn npm_workspace_to_verdaccio() {
         )
     };
     let repo = Repo::with(
-        "[npm]\ndiscover = true\n",
+        "[npm]\ndiscover = true\ntag = \"{unit}-v{version}\"\n",
         &[
             (
                 "package.json",
@@ -273,7 +273,7 @@ fn npm_workspace_to_verdaccio() {
             ),
             (
                 ".cutwater/versions.toml",
-                "[units]\n\"@acme/api\" = \"1.4.3\"\n\"@acme/core\" = \"2.0.0\"\n",
+                &released(&[("@acme/api", "1.4.3"), ("@acme/core", "2.0.0")]),
             ),
             (
                 "packages/core/package.json",
@@ -339,7 +339,7 @@ fn npm_workspace_to_verdaccio() {
 fn npm_token_from_the_named_variable_to_verdaccio() {
     let registry = Verdaccio::start();
     let repo = Repo::with(
-        "[npm]\ndiscover = true\ntoken-variable = \"REGISTRY_TOKEN\"\n\n\
+        "[npm]\ndiscover = true\ntag = \"v{version}\"\ntoken-variable = \"REGISTRY_TOKEN\"\n\n\
          [[unit]]\nname = \"@acme/core\"\nrequired-files = [\"index.js\"]\n",
         &[
             (
@@ -354,7 +354,7 @@ fn npm_token_from_the_named_variable_to_verdaccio() {
             ("index.js", "export {};\n"),
             (
                 ".cutwater/versions.toml",
-                "[units]\n\"@acme/core\" = \"2.0.0\"\n",
+                &released_as("v{version}", &[("@acme/core", "2.0.0")]),
             ),
             ("CHANGELOG.md", "# @acme/core\n\n## 2.0.0\n\n- Core.\n"),
         ],
@@ -415,7 +415,7 @@ fn cargo_workspace_to_a_registry() {
         )
     };
     let repo = Repo::with(
-        "[cargo]\ndiscover = true\n",
+        "[cargo]\ndiscover = true\ntag = \"{unit}-v{version}\"\n",
         &[
             (
                 "Cargo.toml",
@@ -433,7 +433,7 @@ fn cargo_workspace_to_a_registry() {
             ("crates/cw-api/src/lib.rs", "pub use cw_core::core;\n"),
             (
                 ".cutwater/versions.toml",
-                "[units]\ncw-api = \"2.0.0\"\ncw-core = \"2.0.0\"\n",
+                &released(&[("cw-api", "2.0.0"), ("cw-core", "2.0.0")]),
             ),
             (
                 "crates/cw-core/CHANGELOG.md",

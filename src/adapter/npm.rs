@@ -210,6 +210,7 @@ impl Adapter for Npm {
             units,
             edges,
             problems: Vec::new(),
+            no_registry: Vec::new(),
         })
     }
 
@@ -1860,6 +1861,9 @@ mod tests {
 
     /// Without the archive the check packed, nothing is published: the
     /// package is not packed again, unchecked, and no registry is asked.
+    /// The package names a registry on this machine that nothing listens
+    /// on, so that a publication that went on all the same would reach no
+    /// real registry.
     #[test]
     fn publication_without_the_checked_archive_fails() {
         let root = tempfile::tempdir().unwrap();
@@ -1867,7 +1871,8 @@ mod tests {
         write(
             root.path(),
             "package.json",
-            r#"{"name": "tool", "version": "1.0.0", "scripts": {"prepack": "touch packed"}}"#,
+            r#"{"name": "tool", "version": "1.0.0", "scripts": {"prepack": "touch packed"},
+                "publishConfig": {"registry": "http://127.0.0.1:9/"}}"#,
         );
         let err = Npm
             .publish(&PublishRequest {

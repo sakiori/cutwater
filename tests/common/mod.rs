@@ -40,6 +40,31 @@ const PROXY_VARIABLES: [&str; 6] = [
     "all_proxy",
 ];
 
+/// The address of a proxy that nothing listens on: the discard port of this
+/// machine.
+const NO_PROXY: &str = "http://127.0.0.1:9/";
+
+/// The version manifest with each unit released at the version given,
+/// under the tag `<unit>-v<version>`.
+pub fn released(units: &[(&str, &str)]) -> String {
+    released_as("{unit}-v{version}", units)
+}
+
+/// The version manifest with each unit released at the version given, under
+/// the tag that `template` gives.
+pub fn released_as(template: &str, units: &[(&str, &str)]) -> String {
+    let mut text = String::from("[units]\n");
+    for (unit, version) in units {
+        let tag = template
+            .replace("{unit}", unit)
+            .replace("{version}", version);
+        text.push_str(&format!(
+            "\"{unit}\" = {{ version = \"{version}\", tag = \"{tag}\" }}\n"
+        ));
+    }
+    text
+}
+
 /// A git repository in a temporary directory, on the branch `main`, with
 /// git's user and system configuration kept out.
 pub struct Repo {
@@ -131,6 +156,25 @@ impl Repo {
         self.git(&["rev-parse", "HEAD"])
     }
 
+    /// Makes the shell command `command` the clone's `pre-commit` hook. It
+    /// runs with the environment git gives a hook, `GIT_INDEX_FILE`
+    /// included, and finds the tool as `$CUTWATER`.
+    pub fn pre_commit(&self, command: &str) {
+        let hook = self.path().join(".git/hooks/pre-commit");
+        std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        let mut script = String::from("#!/bin/sh\n");
+        for variable in CI_VARIABLES {
+            script.push_str(&format!("unset {variable}\n"));
+        }
+        script.push_str(&format!(
+            "CUTWATER='{}'\n{command}\n",
+            assert_cmd::cargo::cargo_bin!("cutwater").display()
+        ));
+        std::fs::write(&hook, script).unwrap();
+        std::fs::set_permissions(&hook, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+    }
+
     /// The tool, run in the repository with no CI variables set.
     pub fn cutwater(&self) -> assert_cmd::Command {
         self.cutwater_in(self.path())
@@ -149,10 +193,17 @@ impl Repo {
         isolated(cmd, dir)
     }
 
+    /// An ecosystem tool, such as `pnpm` or `cargo`, as a process to spawn
+    /// in the repository with the environment the tests give every tool.
+    pub fn tool(&self, program: &str) -> Command {
+        isolated(Command::new(program), self.path())
+    }
+
     /// Runs an ecosystem tool, such as `pnpm` or `cargo`, in the repository,
     /// as the tool runs it, and fails the test when it fails.
     pub fn run(&self, program: &str, args: &[&str]) {
-        let out = isolated(Command::new(program), self.path())
+        let out = self
+            .tool(program)
             .args(args)
             .output()
             .unwrap_or_else(|err| panic!("cannot run {program}, which this test needs: {err}"));
@@ -215,8 +266,49 @@ fn isolated(mut cmd: Command, dir: &Path) -> Command {
         .env("npm_config_userconfig", "/dev/null")
         .env("npm_config_offline", "true")
         .env("npm_config_update_notifier", "false")
-        .env("CARGO_NET_OFFLINE", "true");
+        .env("CARGO_NET_OFFLINE", "true")
+        // npm's offline mode keeps it from reading a registry, not from
+        // publishing to one. A proxy that nothing listens on does, for
+        // every registry but one on this machine, so that a tool that
+        // misbehaves under test can never publish to a real registry.
+        .env("npm_config_proxy", NO_PROXY)
+        .env("npm_config_https_proxy", NO_PROXY)
+        .env("npm_config_noproxy", LOCAL)
+        // cargo's offline mode is one variable, which a test of a registry
+        // on this machine turns off, and nothing else keeps it from
+        // crates.io then. The same proxy does, and no token of the
+        // machine's user reaches a tool under test.
+        .env("CARGO_HTTP_PROXY", NO_PROXY)
+        .env("NO_PROXY", LOCAL)
+        .env("no_proxy", LOCAL);
+    for (name, _) in std::env::vars_os() {
+        if name.to_str().is_some_and(is_registry_credential) {
+            cmd.env_remove(name);
+        }
+    }
+    for name in REGISTRY_CREDENTIALS {
+        cmd.env_remove(name);
+    }
     cmd
+}
+
+/// The hosts a tool under test reaches without the proxy: this machine.
+const LOCAL: &str = "127.0.0.1,localhost,::1";
+
+/// The variables that hold a credential for crates.io or npm, which a tool
+/// under test never gets from the machine's user.
+const REGISTRY_CREDENTIALS: [&str; 4] = [
+    "CARGO_REGISTRY_TOKEN",
+    "CARGO_REGISTRY_CREDENTIAL_PROVIDER",
+    "NPM_TOKEN",
+    "NODE_AUTH_TOKEN",
+];
+
+/// Whether the variable `name` holds a credential of a Cargo registry, as
+/// `CARGO_REGISTRIES_<NAME>_TOKEN` does.
+fn is_registry_credential(name: &str) -> bool {
+    name.starts_with("CARGO_REGISTR")
+        && (name.ends_with("_TOKEN") || name.ends_with("_CREDENTIAL_PROVIDER"))
 }
 
 /// Registries that hold the given versions, answered by `npm` and `cargo`

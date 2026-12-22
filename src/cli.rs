@@ -21,15 +21,17 @@ enum Command {
     /// Set the repository up: create .cutwater/config.toml for the npm
     /// packages and Cargo crates it finds, importing the settings of
     /// Changesets, and seed the version manifest with the versions their
-    /// registries list.
+    /// registries list. With --unit, in a repository that is set up, add
+    /// units that no registry takes.
     Init(InitArgs),
     /// Create a changeset: the units a change releases, their bumps and the
     /// entry for the release notes. Without arguments, asks in the terminal.
     Add(AddArgs),
     /// Check that a merge request carries a changeset for every unit whose
     /// shipped files, or files it is built from, it changes, list its edits
-    /// of other merge requests' pending changesets, and check that the units' files hold the
-    /// versions of the manifest.
+    /// of other merge requests' pending changesets, and check that the
+    /// units' files hold the versions of the manifest and that the pending
+    /// changesets can be released.
     Check(CheckArgs),
     /// List the pending changesets and the releases they make: each unit's
     /// current and next version and why it is released.
@@ -49,7 +51,8 @@ enum Command {
     Mr(MrArgs),
     /// Check the release merge request, in its pipeline: no pending
     /// changeset names a unit it releases, the units' files hold the
-    /// manifest's versions, and what would be published passes the
+    /// manifest's versions, the project's tags and the registries have
+    /// room for the release, and what would be published passes the
     /// adapters' checks; then run the repository checks.
     Goal(GoalArgs),
     /// Publish the release, in a pipeline of the default branch: in the
@@ -139,9 +142,18 @@ pub struct ReleasedArgs {
 
 #[derive(Debug, Args)]
 pub struct InitArgs {
-    /// A unit that was never published: it gets no manifest entry, and its
-    /// first release is the version its files declare. Repeat it for
+    /// In a repository that is set up, a unit that no registry takes and
+    /// that .cutwater/config.toml lists, to add: its tag template is
+    /// written into the configuration, unless one is stated, and the
+    /// version manifest gets the highest final version that the project's
+    /// tags of that template name, as released already. Repeat it for
     /// several units.
+    #[arg(long = "unit", value_name = "UNIT")]
+    pub units: Vec<String>,
+    /// A unit that was never published: it gets no manifest entry, and its
+    /// first release is the version its files declare. With --unit, a unit
+    /// that was never released, which no tag names: one without an adapter
+    /// starts from 0.0.0. Repeat it for several units.
     #[arg(long = "new", value_name = "UNIT")]
     pub new: Vec<String>,
     /// A unit whose declared version is published although its registry

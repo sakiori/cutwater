@@ -11,8 +11,9 @@ use serde::Serialize;
 use crate::adapter::{AdapterKind, Edge, EdgeKind, UnitVersion};
 use crate::changelog;
 use crate::changeset::{Bump, Changeset};
+use crate::config::CONFIG_FILE;
 use crate::graph;
-use crate::manifest::{self, Manifest};
+use crate::manifest::{self, MANIFEST_FILE, Manifest};
 use crate::prerelease::{Mode, PreEntry, PreState, PreUnit};
 use crate::units::Units;
 
@@ -236,6 +237,13 @@ pub fn plan(input: &Input, accepts: &Accepts) -> Result<Plan> {
     }
     for (name, unit) in &units {
         if unit.bump.is_some() && unit.current.is_none() && unit.declared.is_none() {
+            if unit.adapter == AdapterKind::None {
+                bail!(
+                    "unit `{name}` has no version to release from: its files hold none, and \
+                     {MANIFEST_FILE} has no entry for it. Run `cutwater init --unit {name}`, \
+                     which records what the project's tags say was released"
+                );
+            }
             bail!("unit `{name}` has neither a released version nor a declared one");
         }
     }
@@ -476,7 +484,7 @@ pub fn plan(input: &Input, accepts: &Accepts) -> Result<Plan> {
             unit: name.clone(),
             adapter: unit.adapter,
             current: unit.current.map(|current| current.version.clone()),
-            seeded: unit.current.is_some_and(|current| current.seeded),
+            seeded: unit.current.is_some_and(|current| current.tag.is_none()),
             next: next.clone(),
             bump,
             dependency_bump,
@@ -513,13 +521,38 @@ pub fn plan(input: &Input, accepts: &Accepts) -> Result<Plan> {
         manifest.units.remove(name);
     }
     for release in &releases {
+        let (template, owner) = input
+            .units
+            .tag_of(&release.unit)
+            .with_context(|| format!("the unit {} has no tag template", release.unit))?;
         manifest.units.insert(
             release.unit.clone(),
             manifest::Entry {
                 version: release.next.clone(),
-                seeded: false,
+                tag: Some(template.render(owner, &release.next.to_string())),
             },
         );
+    }
+    // A tag names one release. Two templates can still give the same one:
+    // a unit may take the form that another unit's last release has.
+    for release in &releases {
+        let entry = &manifest.units[&release.unit];
+        if let Some((other, tagged)) = manifest.units.iter().find(|(other, tagged)| {
+            tagged.tag == entry.tag
+                && **other != release.unit
+                && !same_group(input.units, other, &release.unit)
+        }) {
+            bail!(
+                "unit `{}` would be released at {} under the tag `{}`, which is that of `{other}` \
+                 {}; a tag names one release, so give it another tag template in {CONFIG_FILE}, \
+                 or another version: a changeset leads to one, but the first release of a unit \
+                 takes the version its files declare",
+                release.unit,
+                release.next,
+                entry.tag.as_deref().unwrap_or_default(),
+                tagged.version
+            );
+        }
     }
 
     let pending = !releases.is_empty();
@@ -856,7 +889,7 @@ mod tests {
 
     fn fixture(units: &[(&str, &str, &str)], groups: &[&[&str]]) -> Fixture {
         let root = tempfile::tempdir().unwrap();
-        let mut config = String::new();
+        let mut config = "[npm]\ntag = \"{unit}-v{version}\"\n".to_string();
         let mut manifest = Manifest::default();
         let mut declared = BTreeMap::new();
         for (name, released, version) in units {
@@ -869,7 +902,7 @@ mod tests {
                     name.to_string(),
                     manifest::Entry {
                         version: Version::parse(released).unwrap(),
-                        seeded: false,
+                        tag: Some(format!("{name}-v{released}")),
                     },
                 );
             }
@@ -890,7 +923,8 @@ mod tests {
         for (index, members) in groups.iter().enumerate() {
             let members: Vec<String> = members.iter().map(|m| format!("\"{m}\"")).collect();
             config.push_str(&format!(
-                "[[group]]\nname = \"group{index}\"\nunits = [{}]\n",
+                "[[group]]\nname = \"group{index}\"\nunits = [{}]\n\
+                 tag = \"{{group}}-v{{version}}\"\n",
                 members.join(", ")
             ));
         }
@@ -1267,7 +1301,7 @@ mod tests {
             "old".to_string(),
             manifest::Entry {
                 version: Version::new(3, 0, 0),
-                seeded: false,
+                tag: Some("v3.0.0".to_string()),
             },
         );
         let plan = fixture.plan().unwrap();
@@ -1448,16 +1482,49 @@ mod tests {
         )
         .changeset("a", &[("api", "patch")], "Fix.");
         for entry in fixture.manifest.units.values_mut() {
-            entry.seeded = true;
+            entry.tag = None;
         }
         let plan = fixture.plan().unwrap();
         assert!(plan.releases[0].seeded);
         assert_eq!(
             plan.manifest.render().lines().skip(4).collect::<Vec<_>>(),
             [
-                "api = \"1.0.1\"",
+                "api = { version = \"1.0.1\", tag = \"api-v1.0.1\" }",
                 "core = { version = \"2.0.0\", seeded = true }"
             ]
+        );
+    }
+
+    /// The manifest gets the tag that the templates of today give, a fixed
+    /// group's for each member, and keeps those of the units that are not
+    /// released; a tag that names another release is refused.
+    #[test]
+    fn tags_of_the_releases_are_recorded() {
+        let mut fixture = fixture(
+            &[
+                ("api", "1.0.0", "1.0.0"),
+                ("ui", "2.0.0", "2.0.0"),
+                ("web", "1.0.0", "1.0.0"),
+            ],
+            &[&["api", "web"]],
+        )
+        .changeset("a", &[("api", "minor")], "Add.");
+        let tags = |plan: &Plan| -> Vec<String> {
+            let units = plan.manifest.units.values();
+            units.map(|entry| entry.tag.clone().unwrap()).collect()
+        };
+        assert_eq!(
+            tags(&fixture.plan().unwrap()),
+            ["group0-v1.1.0", "ui-v2.0.0", "group0-v1.1.0"]
+        );
+        fixture.manifest.units.get_mut("ui").unwrap().tag = Some("group0-v1.1.0".to_string());
+        let message = format!("{:#}", fixture.plan().unwrap_err());
+        assert!(
+            message.contains(
+                "unit `api` would be released at 1.1.0 under the tag `group0-v1.1.0`, which is \
+                 that of `ui` 2.0.0"
+            ),
+            "{message}"
         );
     }
 
@@ -1475,7 +1542,7 @@ mod tests {
             "legacy".to_string(),
             manifest::Entry {
                 version: Version::new(3, 0, 0),
-                seeded: false,
+                tag: Some("v3.0.0".to_string()),
             },
         );
         let plan = fixture.plan().unwrap();

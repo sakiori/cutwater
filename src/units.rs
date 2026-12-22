@@ -8,6 +8,7 @@ use anyhow::{Result, bail};
 use bstr::BStr;
 use ignore::Match;
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
+use toml::Spanned;
 
 use crate::adapter::{AdapterKind, DiscoverRequest};
 use crate::config::{CONFIG_FILE, Config, GroupSettings, UnitSettings};
@@ -183,115 +184,14 @@ impl Units {
     /// excluded ones, overridden or completed by the listed ones.
     pub fn resolve(root: &Path, config: &Config) -> Result<Units> {
         let mut problems = Vec::new();
-        let mut candidates: BTreeMap<String, Candidate> = BTreeMap::new();
-
-        for kind in AdapterKind::ALL {
-            let settings = config.discovery(kind);
-            if !settings.discover {
-                continue;
-            }
-            let discovery = kind.adapter().discover(&DiscoverRequest {
-                root: root.to_path_buf(),
-            })?;
-            for excluded in settings.exclude {
-                if !discovery
-                    .units
-                    .iter()
-                    .any(|unit| unit.name == *excluded.get_ref())
-                {
-                    problems.push(format!(
-                        "{CONFIG_FILE}, line {}: `{kind}.exclude` names `{}`, which {kind} \
-                         discovery does not find",
-                        config.line(excluded),
-                        excluded.as_ref()
-                    ));
-                }
-            }
-            for unit in discovery.units {
-                if settings
-                    .exclude
-                    .iter()
-                    .any(|name| *name.get_ref() == unit.name)
-                {
-                    continue;
-                }
-                let candidate = Candidate {
-                    path: unit.path,
-                    adapter: kind,
-                    listed: None,
-                };
-                insert(&mut candidates, unit.name, candidate, &mut problems);
-            }
-        }
-
-        let discovered_paths: HashMap<String, String> = candidates
-            .iter()
-            .map(|(name, candidate)| (name.clone(), candidate.path.clone()))
-            .collect();
-        let path_of = |settings: &UnitSettings| {
-            settings
-                .path
-                .clone()
-                .or_else(|| discovered_paths.get(settings.name.as_ref()).cloned())
-                .unwrap_or_else(|| "no path".to_string())
-        };
-        let mut listed: HashMap<&str, &UnitSettings> = HashMap::new();
-        for settings in &config.units {
-            let name = settings.name.as_ref();
-            let line = config.line(&settings.name);
-            if let Some(first) = listed.insert(name, settings) {
-                problems.push(format!(
-                    "{CONFIG_FILE}: two units are named `{name}`: `{}` (line {}) and `{}` \
-                     (line {line})",
-                    path_of(first),
-                    config.line(&first.name),
-                    path_of(settings)
-                ));
-                continue;
-            }
-            let discovered = candidates.get(name);
-            let path = match (&settings.path, discovered) {
-                (Some(path), _) => match normalize_path(root, path) {
-                    Ok(path) => path,
-                    Err(problem) => {
-                        problems.push(format!(
-                            "{CONFIG_FILE}, line {line}: unit `{name}`: {problem}"
-                        ));
-                        continue;
-                    }
-                },
-                (None, Some(discovered)) => discovered.path.clone(),
-                (None, None) => {
-                    problems.push(format!(
-                        "{CONFIG_FILE}, line {line}: unit `{name}` sets no `path`, and no \
-                         adapter discovers a unit of that name"
-                    ));
-                    continue;
-                }
-            };
-            let adapter = match (settings.adapter, discovered) {
-                (Some(adapter), _) => adapter,
-                (None, Some(discovered)) => discovered.adapter,
-                (None, None) => {
-                    problems.push(format!(
-                        "{CONFIG_FILE}, line {line}: unit `{name}` sets no `adapter`, and no \
-                         adapter discovers a unit of that name"
-                    ));
-                    continue;
-                }
-            };
-            candidates.insert(
-                name.to_string(),
-                Candidate {
-                    path,
-                    adapter,
-                    listed: Some(settings),
-                },
-            );
-        }
+        let candidates = candidates(root, config, &mut problems)?;
+        problems.extend(
+            unstated(config, &candidates)
+                .iter()
+                .map(|unstated| unstated.describe(config)),
+        );
 
         let groups = resolve_groups(config, &candidates, &mut problems);
-        let single = candidates.len() == 1;
         let mut units = Vec::new();
         for (name, candidate) in &candidates {
             let settings = candidate.listed;
@@ -308,22 +208,23 @@ impl Units {
                 (None, Some(_)) => None,
                 (template, None) => {
                     let adapter = candidate.adapter;
-                    let adapter_tag = config.discovery(adapter).tag;
-                    let (template, owner) = match (template, adapter_tag) {
-                        (Some(template), _) => (template, format!("the `tag` of unit `{name}`")),
+                    let stated = match (template, config.discovery(adapter).tag) {
+                        (Some(template), _) => {
+                            Some((template, format!("the `tag` of unit `{name}`")))
+                        }
                         (None, Some(template)) => {
-                            (template, format!("`{adapter}.tag`, for unit `{name}`"))
+                            Some((template, format!("`{adapter}.tag`, for unit `{name}`")))
                         }
-                        (None, None) if single => ("v{version}", String::new()),
-                        (None, None) => ("{unit}-v{version}", String::new()),
+                        // `unstated` says so.
+                        (None, None) => None,
                     };
-                    match TagTemplate::parse(template, Owner::Unit) {
-                        Ok(template) => Some(template),
-                        Err(problem) => {
-                            problems.push(format!("{CONFIG_FILE}: {owner}: {problem}"));
-                            None
-                        }
-                    }
+                    stated.and_then(|(template, owner)| {
+                        TagTemplate::parse(template, Owner::Unit)
+                            .map_err(|problem| {
+                                problems.push(format!("{CONFIG_FILE}: {owner}: {problem}"));
+                            })
+                            .ok()
+                    })
                 }
             };
             let shipped = settings.and_then(|s| s.shipped.as_deref());
@@ -419,6 +320,14 @@ impl Units {
         Ok(Units { units, groups })
     }
 
+    /// The tag templates that the configuration of the repository at `root`
+    /// has to state and does not, without which [`Units::resolve`] refuses
+    /// it.
+    pub fn unstated(root: &Path, config: &Config) -> Result<Vec<Unstated>> {
+        let candidates = candidates(root, config, &mut Vec::new())?;
+        Ok(unstated(config, &candidates))
+    }
+
     pub fn iter(&self) -> impl Iterator<Item = &Unit> {
         self.units.iter()
     }
@@ -429,6 +338,18 @@ impl Units {
 
     pub fn groups(&self) -> &[Group] {
         &self.groups
+    }
+
+    /// The template that names the releases of `unit`, with the name it is
+    /// filled in with: its fixed group's, or its own.
+    pub fn tag_of(&self, unit: &str) -> Option<(&TagTemplate, &str)> {
+        match self.group_of(unit) {
+            Some(group) => Some((&group.tag, group.name.as_str())),
+            None => {
+                let unit = self.get(unit)?;
+                Some((unit.tag.as_ref()?, unit.name.as_str()))
+            }
+        }
     }
 
     /// The fixed group `unit` belongs to.
@@ -443,6 +364,241 @@ struct Candidate<'a> {
     path: String,
     adapter: AdapterKind,
     listed: Option<&'a UnitSettings>,
+}
+
+/// A tag template that the configuration has to state and does not: nothing
+/// else says how the tags of the next releases look.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unstated {
+    pub place: TagPlace,
+    /// A template that fits the units the repository has.
+    pub template: &'static str,
+}
+
+/// Where the configuration states a tag template.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TagPlace {
+    /// In the `[[unit]]` entry of the unit.
+    Unit(String),
+    /// In the `[[group]]` entry of the fixed group.
+    Group(String),
+    /// Under the adapter, for its discovered units named here.
+    Adapter(AdapterKind, Vec<String>),
+}
+
+impl Unstated {
+    /// The problem, with the line to add.
+    fn describe(&self, config: &Config) -> String {
+        let line = |name: Option<&Spanned<String>>| {
+            name.map(|name| format!(", line {}", config.line(name)))
+                .unwrap_or_default()
+        };
+        let (line, whose, place) = match &self.place {
+            TagPlace::Unit(name) => (
+                line(config.listed(name).map(|settings| &settings.name)),
+                format!("unit `{name}` has"),
+                "its `[[unit]]` entry".to_string(),
+            ),
+            TagPlace::Group(name) => (
+                line(
+                    config
+                        .groups
+                        .iter()
+                        .map(|settings| &settings.name)
+                        .find(|group| group.get_ref() == name),
+                ),
+                format!("fixed group `{name}` has"),
+                "its `[[group]]` entry".to_string(),
+            ),
+            TagPlace::Adapter(kind, units) => (
+                String::new(),
+                match units.as_slice() {
+                    [unit] => format!("unit `{unit}` has"),
+                    units => format!("units `{}` have", units.join("`, `")),
+                },
+                format!("`[{kind}]`"),
+            ),
+        };
+        format!(
+            "{CONFIG_FILE}{line}: {whose} no tag template, which names the tags of the next \
+             releases; add `tag = \"{}\"`, or another template, to {place}",
+            self.template
+        )
+    }
+}
+
+/// The tag template that fits a unit: the version alone for the only one of
+/// its repository, and its name too for one of several.
+pub fn unit_template(only: bool) -> &'static str {
+    if only {
+        "v{version}"
+    } else {
+        "{unit}-v{version}"
+    }
+}
+
+/// The tag template that fits a fixed group: the version alone for one of
+/// every unit of its repository, and its name too for any other.
+pub fn group_template(every_unit: bool) -> &'static str {
+    if every_unit {
+        "v{version}"
+    } else {
+        "{group}-v{version}"
+    }
+}
+
+/// The tag templates that the configuration has to state and does not: the
+/// template of a unit is its own, its adapter's or its fixed group's.
+fn unstated(config: &Config, candidates: &BTreeMap<String, Candidate>) -> Vec<Unstated> {
+    let mut unstated = Vec::new();
+    for group in config.groups.iter().filter(|group| group.tag.is_none()) {
+        let every_unit = candidates.keys().all(|name| group.units.contains(name));
+        unstated.push(Unstated {
+            place: TagPlace::Group(group.name.get_ref().clone()),
+            template: group_template(every_unit),
+        });
+    }
+    let template = unit_template(candidates.len() == 1);
+    let mut discovered: BTreeMap<AdapterKind, Vec<String>> = BTreeMap::new();
+    for (name, candidate) in candidates {
+        let grouped = config.groups.iter().any(|group| group.units.contains(name));
+        if grouped || config.discovery(candidate.adapter).tag.is_some() {
+            continue;
+        }
+        match candidate.listed {
+            Some(settings) if settings.tag.is_some() => {}
+            Some(_) => unstated.push(Unstated {
+                place: TagPlace::Unit(name.clone()),
+                template,
+            }),
+            None => discovered
+                .entry(candidate.adapter)
+                .or_default()
+                .push(name.clone()),
+        }
+    }
+    unstated.extend(discovered.into_iter().map(|(kind, units)| Unstated {
+        place: TagPlace::Adapter(kind, units),
+        template,
+    }));
+    unstated
+}
+
+/// The units of the repository at `root` before their settings are judged:
+/// the discovered ones less the excluded ones, overridden or completed by
+/// the listed ones.
+fn candidates<'a>(
+    root: &Path,
+    config: &'a Config,
+    problems: &mut Vec<String>,
+) -> Result<BTreeMap<String, Candidate<'a>>> {
+    let mut candidates: BTreeMap<String, Candidate> = BTreeMap::new();
+
+    for kind in AdapterKind::ALL {
+        let settings = config.discovery(kind);
+        if !settings.discover {
+            continue;
+        }
+        let discovery = kind.adapter().discover(&DiscoverRequest {
+            root: root.to_path_buf(),
+        })?;
+        for excluded in settings.exclude {
+            if !discovery
+                .units
+                .iter()
+                .any(|unit| unit.name == *excluded.get_ref())
+            {
+                problems.push(format!(
+                    "{CONFIG_FILE}, line {}: `{kind}.exclude` names `{}`, which {kind} \
+                     discovery does not find",
+                    config.line(excluded),
+                    excluded.as_ref()
+                ));
+            }
+        }
+        for unit in discovery.units {
+            if settings
+                .exclude
+                .iter()
+                .any(|name| *name.get_ref() == unit.name)
+            {
+                continue;
+            }
+            let candidate = Candidate {
+                path: unit.path,
+                adapter: kind,
+                listed: None,
+            };
+            insert(&mut candidates, unit.name, candidate, problems);
+        }
+    }
+
+    let discovered_paths: HashMap<String, String> = candidates
+        .iter()
+        .map(|(name, candidate)| (name.clone(), candidate.path.clone()))
+        .collect();
+    let path_of = |settings: &UnitSettings| {
+        settings
+            .path
+            .clone()
+            .or_else(|| discovered_paths.get(settings.name.as_ref()).cloned())
+            .unwrap_or_else(|| "no path".to_string())
+    };
+    let mut listed: HashMap<&str, &UnitSettings> = HashMap::new();
+    for settings in &config.units {
+        let name = settings.name.as_ref();
+        let line = config.line(&settings.name);
+        if let Some(first) = listed.insert(name, settings) {
+            problems.push(format!(
+                "{CONFIG_FILE}: two units are named `{name}`: `{}` (line {}) and `{}` \
+                 (line {line})",
+                path_of(first),
+                config.line(&first.name),
+                path_of(settings)
+            ));
+            continue;
+        }
+        let discovered = candidates.get(name);
+        let path = match (&settings.path, discovered) {
+            (Some(path), _) => match normalize_path(root, path) {
+                Ok(path) => path,
+                Err(problem) => {
+                    problems.push(format!(
+                        "{CONFIG_FILE}, line {line}: unit `{name}`: {problem}"
+                    ));
+                    continue;
+                }
+            },
+            (None, Some(discovered)) => discovered.path.clone(),
+            (None, None) => {
+                problems.push(format!(
+                    "{CONFIG_FILE}, line {line}: unit `{name}` sets no `path`, and no \
+                     adapter discovers a unit of that name"
+                ));
+                continue;
+            }
+        };
+        let adapter = match (settings.adapter, discovered) {
+            (Some(adapter), _) => adapter,
+            (None, Some(discovered)) => discovered.adapter,
+            (None, None) => {
+                problems.push(format!(
+                    "{CONFIG_FILE}, line {line}: unit `{name}` sets no `adapter`, and no \
+                     adapter discovers a unit of that name"
+                ));
+                continue;
+            }
+        };
+        candidates.insert(
+            name.to_string(),
+            Candidate {
+                path,
+                adapter,
+                listed: Some(settings),
+            },
+        );
+    }
+    Ok(candidates)
 }
 
 fn insert<'a>(
@@ -508,14 +664,10 @@ fn resolve_groups(
                 "{CONFIG_FILE}, line {line}: fixed group `{name}` needs two or more units"
             ));
         }
-        // A group of every unit is tagged like a repository's single unit.
-        let every_unit = candidates.keys().all(|name| members.contains(name));
-        let default = if every_unit {
-            "v{version}"
-        } else {
-            "{group}-v{version}"
+        // `unstated` says so.
+        let Some(template) = settings.tag.as_deref() else {
+            continue;
         };
-        let template = settings.tag.as_deref().unwrap_or(default);
         match TagTemplate::parse(template, Owner::Group) {
             Ok(tag) => groups.push(Group {
                 name: name.to_string(),
@@ -530,7 +682,6 @@ fn resolve_groups(
     groups
 }
 
-/// Two owners whose templates give the same tag for the same version.
 /// A version with every kind of part, to try a template's tags with.
 const SAMPLE_VERSION: &str = "1.2.3-rc.1+build.4";
 
@@ -597,7 +748,7 @@ fn asset_pattern_problem(pattern: &str) -> Option<String> {
             "`{pattern}` leaves the repository; give it relative to the repository root"
         ));
     }
-    globset::Glob::new(&crate::assets::for_version(pattern, "0.0.0"))
+    crate::assets::AssetPattern::new(pattern, "0.0.0")
         .err()
         .map(|err| format!("`{pattern}`: {err}"))
 }
@@ -725,8 +876,9 @@ impl TagTemplate {
         Ok(Self(template.to_string()))
     }
 
-    /// The template with the owner's name filled in.
-    fn resolve(&self, name: &str) -> String {
+    /// The template with the owner's name filled in, as its tags look:
+    /// `kvm-v{version}`.
+    pub fn resolve(&self, name: &str) -> String {
         self.0.replace("{unit}", name).replace("{group}", name)
     }
 
@@ -737,6 +889,16 @@ impl TagTemplate {
 
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+
+    /// The version that `tag` gives the unit or group `name` by this
+    /// template; `None` for a tag of another form.
+    pub fn version_of(&self, name: &str, tag: &str) -> Option<semver::Version> {
+        let resolved = self.resolve(name);
+        let (before, after) = resolved.split_once("{version}")?;
+        let version = tag.strip_prefix(before)?.strip_suffix(after)?;
+        let version = semver::Version::parse(version).ok()?;
+        (self.render(name, &version.to_string()) == tag).then_some(version)
     }
 }
 
@@ -752,8 +914,46 @@ mod tests {
         root
     }
 
+    /// The units by `config`, with a tag template wherever it states none,
+    /// as most of these tests are about something else.
     fn resolve(root: &Path, config: &str) -> Result<Units> {
-        Units::resolve(root, &Config::parse(config).unwrap())
+        let mut config = Config::parse(config).unwrap();
+        for tag in [
+            &mut config.npm.tag,
+            &mut config.cargo.tag,
+            &mut config.maven.tag,
+        ] {
+            tag.get_or_insert("{unit}-v{version}".to_string());
+        }
+        for group in &mut config.groups {
+            group.tag.get_or_insert("{group}-v{version}".to_string());
+        }
+        Units::resolve(root, &config)
+    }
+
+    #[test]
+    fn versions_that_tags_name() {
+        let version = |text: &str| Some(semver::Version::parse(text).unwrap());
+        let own = TagTemplate::parse("{unit}-v{version}", Owner::Unit).unwrap();
+        assert_eq!(own.resolve("kvm"), "kvm-v{version}");
+        assert_eq!(own.version_of("kvm", "kvm-v0.3.0"), version("0.3.0"));
+        assert_eq!(
+            own.version_of("kvm", "kvm-v1.0.0-rc.1"),
+            version("1.0.0-rc.1")
+        );
+        for other in [
+            "keenetic-v0.3.0",
+            "v0.3.0",
+            "kvm-v0.3",
+            "kvm-vnext",
+            "kvm-v",
+        ] {
+            assert_eq!(own.version_of("kvm", other), None, "{other}");
+        }
+        let plain = TagTemplate::parse("v{version}", Owner::Group).unwrap();
+        assert_eq!(plain.version_of("tools", "v0.5.0"), version("0.5.0"));
+        assert_eq!(plain.version_of("tools", "kvm-v0.5.0"), None);
+        assert_eq!(plain.version_of("tools", "v01.5.0"), None);
     }
 
     fn error(root: &Path, config: &str) -> String {
@@ -769,15 +969,46 @@ mod tests {
     const CORE_AND_API: &str = "[[unit]]\nname = \"core\"\npath = \"core\"\nadapter = \"cargo\"\n\
                                 [[unit]]\nname = \"api\"\npath = \"api\"\nadapter = \"npm\"\n";
 
+    /// Every unit has a stated tag template, its own, its adapter's or its
+    /// fixed group's; a configuration without one is refused with the line
+    /// to add, which fits the units there are.
     #[test]
-    fn tag_defaults_with_several_units() {
-        let root = repo(&["core", "api"]);
-        let units = resolve(root.path(), CORE_AND_API).unwrap();
-        let api = units.get("api").unwrap();
+    fn tag_templates_are_stated() {
+        let root = repo(&["core", "api", "tool"]);
+        write(root.path(), "package.json", r#"{"name": "web"}"#);
+        let error = |config: &str| {
+            let config = Config::parse(config).unwrap();
+            format!("{:#}", Units::resolve(root.path(), &config).unwrap_err())
+        };
+        let alone = "[[unit]]\nname = \"tool\"\npath = \"tool\"\nadapter = \"none\"\n";
         assert_eq!(
-            api.tag.as_ref().unwrap().render("api", "1.4.3"),
-            "api-v1.4.3"
+            error(alone),
+            ".cutwater/config.toml, line 2: unit `tool` has no tag template, which names the tags \
+             of the next releases; add `tag = \"v{version}\"`, or another template, to its \
+             `[[unit]]` entry"
         );
+        assert_eq!(
+            error("[npm]\ndiscover = true\n"),
+            ".cutwater/config.toml: unit `web` has no tag template, which names the tags of the \
+             next releases; add `tag = \"v{version}\"`, or another template, to `[npm]`"
+        );
+        let group = "[[group]]\nname = \"sdk\"\nunits = [\"core\", \"api\"]\n";
+        let message = error(&format!("{CORE_AND_API}{group}"));
+        assert!(
+            message.contains("line 10: fixed group `sdk` has no tag template")
+                && message.contains("add `tag = \"v{version}\"`"),
+            "{message}"
+        );
+        let message = error(&format!("{CORE_AND_API}{group}{alone}"));
+        for expected in [
+            "fixed group `sdk` has no tag template, which names the tags of the next releases; \
+             add `tag = \"{group}-v{version}\"`, or another template, to its `[[group]]` entry",
+            "unit `tool` has no tag template, which names the tags of the next releases; add \
+             `tag = \"{unit}-v{version}\"`",
+        ] {
+            assert!(message.contains(expected), "{expected}\n---\n{message}");
+        }
+        assert_eq!(message.lines().count(), 2, "{message}");
     }
 
     #[test]
@@ -815,19 +1046,7 @@ mod tests {
     }
 
     #[test]
-    fn tag_default_with_one_unit() {
-        let root = repo(&[]);
-        let units = resolve(
-            root.path(),
-            "[[unit]]\nname = \"tool\"\npath = \".\"\nadapter = \"cargo\"\n",
-        )
-        .unwrap();
-        let tool = units.get("tool").unwrap();
-        assert_eq!(tool.tag.as_ref().unwrap().render("tool", "0.3.0"), "v0.3.0");
-    }
-
-    #[test]
-    fn fixed_group_takes_the_tags() {
+    fn members_take_the_tags_of_their_fixed_group() {
         let root = repo(&["web", "ui", "api"]);
         let units = resolve(
             root.path(),
@@ -840,20 +1059,6 @@ mod tests {
         assert!(units.get("web").unwrap().tag.is_none());
         let group = units.group_of("ui").unwrap();
         assert_eq!(group.tag.render("frontend", "2.2.0"), "frontend-v2.2.0");
-    }
-
-    #[test]
-    fn group_of_every_unit_is_tagged_like_a_single_unit() {
-        let root = repo(&["core", "api"]);
-        let units = resolve(
-            root.path(),
-            "[[unit]]\nname = \"core\"\npath = \"core\"\nadapter = \"cargo\"\n\
-             [[unit]]\nname = \"api\"\npath = \"api\"\nadapter = \"cargo\"\n\
-             [[group]]\nname = \"crates\"\nunits = [\"core\", \"api\"]\n",
-        )
-        .unwrap();
-        let group = units.group_of("api").unwrap();
-        assert_eq!(group.tag.render("crates", "2.0.0"), "v2.0.0");
     }
 
     #[test]

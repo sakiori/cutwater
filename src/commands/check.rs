@@ -9,8 +9,9 @@ use std::process::ExitCode;
 
 use anyhow::Result;
 
-use super::base::Base;
-use super::{Inspected, Repository};
+use super::base::{self, Base};
+use super::init::TagHistory;
+use super::{Inspected, Planned, Repository};
 use crate::adapter::UnitVersion;
 use crate::changes::{self, ChangedFile, Status};
 use crate::changeset::{self, Changeset};
@@ -30,9 +31,17 @@ pub fn run(args: &CheckArgs) -> Result<ExitCode> {
     let disagreements = disagreements(&manifest, &inspected.declared);
     let mut sound = print_disagreements(&disagreements);
     sound &= inspected.print_problems();
-    // A tree that cannot be planned would stop every later release.
+    let added = units_are_added(&repo, &manifest, &inspected);
+    sound &= added;
+    // A tree that cannot be planned would stop every later release, and
+    // changesets that lead to none, as to a tag that another release has,
+    // the next one.
+    let planned = repo.plan_from(pending.clone(), &inspected);
     if let Err(err) = plan::plannable(&repo.units, &inspected.declared, &inspected.edges) {
         eprintln!("error: this tree cannot be planned: {err:#}");
+        sound = false;
+    } else if added && let Err(err) = &planned {
+        eprintln!("error: the pending changesets cannot be released: {err:#}");
         sound = false;
     }
 
@@ -42,7 +51,7 @@ pub fn run(args: &CheckArgs) -> Result<ExitCode> {
              no changeset.",
             release.branch
         )?;
-        let checked = repository_checks(&repo, pending, &manifest, &inspected)?;
+        let checked = repository_checks(&repo, &planned, &manifest, &inspected)?;
         return Ok(exit_code(sound && checked));
     }
 
@@ -62,31 +71,45 @@ pub fn run(args: &CheckArgs) -> Result<ExitCode> {
             (file.path.clone(), changeset)
         })
         .collect();
-    let report = evaluate(&repo.units, &changed, &pending, &before);
+    let mut report = evaluate(&repo.units, &changed, &pending, &before);
+    let base_manifest = base.manifest(&repo.git)?;
+    let additions = match &base_manifest {
+        Some(base) => Additions::of(&repo, &inspected, base, &manifest)?,
+        None => Additions {
+            only: true,
+            problems: Vec::new(),
+        },
+    };
+    // What `cutwater init --unit` writes is no edit by hand, and a manifest
+    // that cannot be read is mended by hand.
+    if additions.only && report.manifest_change == Some(Status::Modified) {
+        report.manifest_change = None;
+    }
 
     crate::outln!("Comparing HEAD with {} ({}).", base.commit, base.origin)?;
     print(&report)?;
-    let checked = repository_checks(&repo, pending, &manifest, &inspected)?;
+    sound &= additions.print();
+    if base_manifest.is_none() {
+        sound &= base::tags_exist(&repo, &manifest)?;
+    }
+    let checked = repository_checks(&repo, &planned, &manifest, &inspected)?;
     Ok(exit_code(sound && report.passed() && checked))
 }
 
-/// Runs the repository checks of `check` with the plan of the pending
-/// changesets; `false` when one fails or the plan cannot be made.
+/// Runs the repository checks of `check` with `planned`, the plan of the
+/// pending changesets; `false` when one fails or the plan cannot be made.
 fn repository_checks(
     repo: &Repository,
-    pending: Vec<Changeset>,
+    planned: &Result<Planned>,
     manifest: &Manifest,
     inspected: &Inspected,
 ) -> Result<bool> {
     if checks::for_step(&repo.config.checks, CheckStep::Check).is_empty() {
         return Ok(true);
     }
-    let planned = match repo.plan_from(pending, inspected) {
-        Ok(planned) => planned,
-        Err(err) => {
-            eprintln!("error: the repository checks need the plan, which cannot be made: {err:#}");
-            return Ok(false);
-        }
+    let Ok(planned) = planned else {
+        eprintln!("error: the repository checks did not run, as they need the plan");
+        return Ok(false);
     };
     repo.repository_checks(
         CheckStep::Check,
@@ -190,6 +213,129 @@ pub(super) fn print_disagreements(disagreements: &[Disagreement]) -> bool {
         );
     }
     disagreements.is_empty()
+}
+
+/// Fails for each unit that `cutwater init --unit` has not added: no
+/// registry takes it, and its files hold no version, so without a manifest
+/// entry nothing tells what it released. `true` when there is none.
+fn units_are_added(repo: &Repository, manifest: &Manifest, inspected: &Inspected) -> bool {
+    let absent: Vec<&String> = repo
+        .units
+        .iter()
+        .map(|unit| &unit.name)
+        .filter(|name| inspected.no_registry.contains(*name))
+        .filter(|name| manifest.get(name).is_none() && !inspected.declared.contains_key(*name))
+        .collect();
+    if absent.is_empty() {
+        return true;
+    }
+    eprintln!("error: no registry takes these units, and they are not added yet:");
+    for unit in &absent {
+        eprintln!("  {unit}: {MANIFEST_FILE} has no entry for it, and its files hold no version");
+    }
+    eprintln!(
+        "Their tags are all that tells their releases. Run `cutwater init{}`, which records in \
+         {MANIFEST_FILE} what the project's tags say was released; add `--new <unit>` for one \
+         that was never released.",
+        absent
+            .iter()
+            .map(|unit| format!(" --unit {unit}"))
+            .collect::<String>()
+    );
+    false
+}
+
+/// The manifest entries a merge request adds for units that no registry
+/// takes, which `cutwater init --unit` writes from the project's tags.
+struct Additions {
+    /// Whether the merge request changes nothing else in the manifest.
+    only: bool,
+    /// The added entries that are not what the command writes.
+    problems: Vec<String>,
+}
+
+impl Additions {
+    fn of(
+        repo: &Repository,
+        inspected: &Inspected,
+        base: &Manifest,
+        head: &Manifest,
+    ) -> Result<Additions> {
+        let mut only = base.units.keys().all(|unit| head.get(unit).is_some());
+        let mut added = Vec::new();
+        for (name, entry) in &head.units {
+            match base.get(name) {
+                Some(before) => only &= before == entry,
+                None if inspected.no_registry.contains(name) => added.push((name, entry)),
+                None => only = false,
+            }
+        }
+        let mut problems = Vec::new();
+        if added.is_empty() {
+            return Ok(Additions { only, problems });
+        }
+        let existing = repo.git.project_tags()?;
+        for (name, entry) in added {
+            let Some(history) = TagHistory::of(&repo.units, name, &existing) else {
+                continue;
+            };
+            let recorded = if entry.tag.is_none() {
+                format!("{} as released before", entry.version)
+            } else {
+                format!("{} as a release to publish", entry.version)
+            };
+            let tags = &history.tags;
+            match history.first_entry(name, inspected.declared_in_files(name)) {
+                Ok(Some(version)) if entry.tag.is_none() && entry.version == version => {}
+                Ok(Some(version)) => {
+                    let left_out = if history.prereleases.contains(&entry.version) {
+                        "; a prerelease is not recorded, as no release followed it"
+                    } else {
+                        ""
+                    };
+                    problems.push(if history.highest.is_none() && version.pre.is_empty() {
+                        format!(
+                            "{name}: it records {recorded}, but no tag of the form `{tags}` \
+                             names a release, so nothing was released: a unit that was never \
+                             released starts from {version}{left_out}"
+                        )
+                    } else {
+                        format!(
+                            "{name}: it records {recorded}, but the project's tags `{tags}` \
+                             name {version} as its last release{left_out}"
+                        )
+                    });
+                }
+                Ok(None) => problems.push(format!(
+                    "{name}: it records {recorded}, but no tag of the form `{tags}` names that \
+                     version: the unit is new, and its first release is the version its files \
+                     declare, without an entry"
+                )),
+                Err(problem) => problems.push(problem),
+            }
+        }
+        Ok(Additions { only, problems })
+    }
+
+    /// Prints the entries that are not what the command writes; `true`
+    /// when there is none.
+    fn print(&self) -> bool {
+        if self.problems.is_empty() {
+            return true;
+        }
+        eprintln!(
+            "error: this merge request adds entries to {MANIFEST_FILE} that the project's tags \
+             do not bear out:"
+        );
+        for problem in &self.problems {
+            eprintln!("  {problem}");
+        }
+        eprintln!(
+            "Do not write the entry of a unit by hand: remove it and run `cutwater init --unit \
+             <unit>`, which records what the tags say."
+        );
+        false
+    }
 }
 
 /// The verdict of `check` and what it rests on.
@@ -451,7 +597,11 @@ mod tests {
 
     #[test]
     fn disagreements_only_where_files_hold_the_release() {
-        let manifest = Manifest::parse("[units]\napi = \"1.4.2\"\nbilling = \"1.3.0\"\n").unwrap();
+        let manifest = Manifest::parse(
+            "[units]\napi = { version = \"1.4.2\", tag = \"api-v1.4.2\" }\n\
+             billing = { version = \"1.3.0\", tag = \"billing-v1.3.0\" }\n",
+        )
+        .unwrap();
         let declared = |name: &str, version: &str, holds_release: bool| {
             (
                 name.to_string(),
@@ -489,10 +639,9 @@ mod tests {
     #[test]
     fn snapshots_lead_above_the_released_version() {
         let manifest = Manifest::parse(
-            "[units]
-billing = \"1.3.0\"
-ledger = \"2.1.0\"
-orders = \"1.5.0-beta.0\"\n\
+            "[units]\nbilling = { version = \"1.3.0\", tag = \"billing-v1.3.0\" }\n\
+             ledger = { version = \"2.1.0\", tag = \"ledger-v2.1.0\" }\n\
+             orders = { version = \"1.5.0-beta.0\", tag = \"orders-v1.5.0-beta.0\" }\n\
              audit = { version = \"0.9.0\", seeded = true }\n",
         )
         .unwrap();

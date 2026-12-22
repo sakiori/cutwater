@@ -140,7 +140,7 @@ mod tests {
 
     fn units(names: &[&str], groups: &[&[&str]]) -> (tempfile::TempDir, Units) {
         let root = tempfile::tempdir().unwrap();
-        let mut config = String::new();
+        let mut config = "[npm]\ntag = \"{unit}-v{version}\"\n".to_string();
         for name in names {
             std::fs::create_dir_all(root.path().join(name)).unwrap();
             config.push_str(&format!(
@@ -150,7 +150,7 @@ mod tests {
         for (index, members) in groups.iter().enumerate() {
             let members: Vec<String> = members.iter().map(|m| format!("\"{m}\"")).collect();
             config.push_str(&format!(
-                "[[group]]\nname = \"g{index}\"\nunits = [{}]\n",
+                "[[group]]\nname = \"g{index}\"\nunits = [{}]\ntag = \"g{index}-v{{version}}\"\n",
                 members.join(", ")
             ));
         }

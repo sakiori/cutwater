@@ -1,11 +1,11 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "cutwater version manifest",
-  "description": "The released version of every unit, in `.cutwater/versions.toml`. Only `cutwater init` and `cutwater version` write it.",
+  "description": "The released version of every unit and the tag of its release, in `.cutwater/versions.toml`. Only `cutwater init` and `cutwater version` write it.",
   "type": "object",
   "properties": {
     "units": {
-      "description": "The released version of each unit, by unit name.",
+      "description": "The release of each unit, by unit name.",
       "type": "object",
       "additionalProperties": {
         "$ref": "#/$defs/UnitEntry"
@@ -15,6 +15,24 @@
   },
   "additionalProperties": false,
   "$defs": {
+    "Released": {
+      "type": "object",
+      "properties": {
+        "tag": {
+          "description": "The tag of the release, the unit's own or its fixed group's. It\nstays as it is when the configuration gives later releases other\ntags.",
+          "type": "string"
+        },
+        "version": {
+          "description": "The version the release published.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "version",
+        "tag"
+      ]
+    },
     "Seeded": {
       "type": "object",
       "properties": {
@@ -23,7 +41,7 @@
           "const": true
         },
         "version": {
-          "description": "The version the unit's files declared.",
+          "description": "The version released before.",
           "type": "string"
         }
       },
@@ -36,11 +54,11 @@
     "UnitEntry": {
       "anyOf": [
         {
-          "description": "The version the unit's last release published.",
-          "type": "string"
+          "description": "The unit's last release.",
+          "$ref": "#/$defs/Released"
         },
         {
-          "description": "A version `init` took from the unit's files when the repository\nadopted cutwater. It counts as released but was never tagged; the\nunit's next release replaces the entry with an ordinary one.",
+          "description": "A version released before cutwater released the unit, which `init`\nrecorded: the one its registry lists, or, for a unit that no\nregistry takes, the highest one the project's tags name, and 0.0.0\nwhere they name none. It counts as released, and cutwater neither\npublishes nor tags it; the unit's next release replaces the entry.",
           "$ref": "#/$defs/Seeded"
         }
       ]

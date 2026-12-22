@@ -19,7 +19,7 @@ use gitlab::api::projects::packages::generic::UploadPackageFile;
 use gitlab::api::projects::packages::package_files::PackageFiles;
 use gitlab::api::projects::pipelines::{PipelineOrderBy, Pipelines};
 use gitlab::api::projects::protected_tags::ProtectedTags;
-use gitlab::api::projects::releases::links::LinkType;
+use gitlab::api::projects::releases::links::{CreateReleaseLink, LinkType};
 use gitlab::api::projects::releases::{CreateRelease, CreateReleaseAssetLinks};
 use gitlab::api::projects::repository::branches::Branch;
 use gitlab::api::projects::repository::commits::{CommitAction, CommitActionType, CreateCommit};
@@ -30,8 +30,9 @@ use gitlab::{CertificateBundle, GitlabBuilder, RestError};
 use serde::Deserialize;
 
 use super::{
-    Bot, Commit, CreateAccess, FileChange, Forge, GroupShare, MergeMethod, MergeRequest,
-    MergeSettings, NewCommit, NewRelease, PackageFile, Pipeline, ProtectedTag,
+    Bot, Commit, CreateAccess, FileChange, Forge, GroupShare, LinkedAsset, MergeMethod,
+    MergeRequest, MergeSettings, NewCommit, NewRelease, PackageFile, Pipeline, ProtectedTag,
+    Release, ReleaseLink,
 };
 use crate::config::{GitLabSettings, JOB_TOKEN_VARIABLE};
 
@@ -454,6 +455,25 @@ struct PackageFileJson {
     file_sha256: Option<String>,
 }
 
+/// The fields of a release that `publish` reads.
+#[derive(Deserialize)]
+struct ReleaseJson {
+    #[serde(default)]
+    assets: ReleaseAssetsJson,
+}
+
+#[derive(Default, Deserialize)]
+struct ReleaseAssetsJson {
+    #[serde(default)]
+    links: Vec<ReleaseLinkJson>,
+}
+
+#[derive(Deserialize)]
+struct ReleaseLinkJson {
+    name: String,
+    url: String,
+}
+
 /// The release of a tag. The `gitlab` crate's endpoint puts the tag into
 /// the path unescaped, so that a tag with `/` is never found.
 struct ReleaseByTag<'a> {
@@ -761,14 +781,24 @@ impl Forge for GitLab {
         Ok(tag.map(|tag| tag.commit.id))
     }
 
-    fn has_release(&self, tag: &str) -> Result<bool> {
+    fn release(&self, tag: &str) -> Result<Option<Release>> {
         let endpoint = ReleaseByTag {
             project: self.project(),
             tag,
         };
-        let release: Option<serde_json::Value> =
+        let release: Option<ReleaseJson> =
             self.query_optional(&format!("read the release of `{tag}`"), &endpoint)?;
-        Ok(release.is_some())
+        Ok(release.map(|release| Release {
+            links: release
+                .assets
+                .links
+                .into_iter()
+                .map(|link| LinkedAsset {
+                    name: link.name,
+                    url: link.url,
+                })
+                .collect(),
+        }))
     }
 
     fn latest_pipeline(&self, commit: &str, branch: &str) -> Result<Option<Pipeline>> {
@@ -883,6 +913,22 @@ impl Forge for GitLab {
             .build()
             .context("the release endpoint lacks a field")?;
         self.send(&format!("create the release `{}`", release.tag), endpoint)
+    }
+
+    fn add_release_link(&self, tag: &str, link: &ReleaseLink) -> Result<()> {
+        let endpoint = CreateReleaseLink::builder()
+            .project(self.project())
+            .tag_name(tag)
+            .name(link.name.as_str())
+            .url(link.url.as_str())
+            .direct_asset_path(link.path.as_str())
+            .link_type(LinkType::Package)
+            .build()
+            .context("the release link endpoint lacks a field")?;
+        self.send(
+            &format!("link `{}` from the release `{tag}`", link.name),
+            endpoint,
+        )
     }
 }
 
@@ -1327,7 +1373,11 @@ mod tests {
         server
             .mock("GET", "/api/v4/projects/7/releases/api-v1.4.3")
             .match_query(Matcher::Any)
-            .with_body(r#"{"tag_name": "api-v1.4.3"}"#)
+            .with_body(
+                r#"{"tag_name": "api-v1.4.3", "assets": {"count": 5, "links": [
+                    {"id": 3, "name": "api.tar.gz", "url": "https://gitlab.example/api.tar.gz",
+                     "direct_asset_url": "https://gitlab.example/d/api.tar.gz"}]}}"#,
+            )
             .create();
         server
             .mock(
@@ -1368,13 +1418,24 @@ mod tests {
             .create();
         assert_eq!(forge.tag("api-v1.4.3").unwrap().as_deref(), Some("aaa"));
         assert_eq!(forge.tag("api-v1.4.4").unwrap(), None);
-        assert!(forge.has_release("api-v1.4.3").unwrap());
+        assert_eq!(
+            forge.release("api-v1.4.3").unwrap(),
+            Some(Release {
+                links: vec![LinkedAsset {
+                    name: "api.tar.gz".to_string(),
+                    url: "https://gitlab.example/api.tar.gz".to_string(),
+                }],
+            })
+        );
         assert_eq!(
             forge.tag("@acme/core@2.0.0").unwrap().as_deref(),
             Some("ccc")
         );
-        assert!(forge.has_release("@acme/core@2.0.0").unwrap());
-        assert!(!forge.has_release("api-v1.4.4").unwrap());
+        assert_eq!(
+            forge.release("@acme/core@2.0.0").unwrap(),
+            Some(Release::default())
+        );
+        assert_eq!(forge.release("api-v1.4.4").unwrap(), None);
         let pipeline = forge.latest_pipeline("aaa", "main").unwrap().unwrap();
         assert_eq!(
             pipeline,
@@ -1478,5 +1539,36 @@ mod tests {
             })
             .unwrap();
         create.assert();
+    }
+
+    #[test]
+    fn add_release_link_names_the_file_of_an_existing_release() {
+        let (mut server, forge) = forge();
+        let link = server
+            .mock(
+                "POST",
+                "/api/v4/projects/7/releases/tools%2Fv1.0.0/assets/links",
+            )
+            .match_query(Matcher::Any)
+            .match_body(Matcher::AllOf(vec![
+                Matcher::UrlEncoded("name".into(), "cli-linux".into()),
+                Matcher::UrlEncoded("url".into(), "https://gitlab.example/cli-linux".into()),
+                Matcher::UrlEncoded("direct_asset_path".into(), "/cli-linux".into()),
+                Matcher::UrlEncoded("link_type".into(), "package".into()),
+            ]))
+            .with_status(201)
+            .with_body("{}")
+            .create();
+        forge
+            .add_release_link(
+                "tools/v1.0.0",
+                &crate::forge::ReleaseLink {
+                    name: "cli-linux".to_string(),
+                    url: "https://gitlab.example/cli-linux".to_string(),
+                    path: "/cli-linux".to_string(),
+                },
+            )
+            .unwrap();
+        link.assert();
     }
 }

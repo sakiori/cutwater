@@ -5,12 +5,12 @@
 mod common;
 
 use common::publish::{GitLab, TOKEN};
-use common::{Registry, Repo};
+use common::{Registry, Repo, released, released_as};
 use predicates::prelude::*;
 use predicates::str::contains;
 use serde_json::{Value, json};
 
-const CONFIG: &str = "[npm]\ndiscover = true\n";
+const CONFIG: &str = "[npm]\ndiscover = true\ntag = \"{unit}-v{version}\"\n";
 
 fn package_json(name: &str, version: &str, dependencies: &str) -> String {
     format!(
@@ -37,7 +37,7 @@ fn workspace_with(config: &str) -> (Repo, String, String) {
             ),
             (
                 ".cutwater/versions.toml",
-                "[units]\napi = \"1.4.2\"\ncore = \"1.0.0\"\n",
+                &released(&[("api", "1.4.2"), ("core", "1.0.0")]),
             ),
             (
                 "packages/core/package.json",
@@ -52,7 +52,7 @@ fn workspace_with(config: &str) -> (Repo, String, String) {
     let first = repo.git(&["rev-parse", "HEAD"]);
     repo.write(
         ".cutwater/versions.toml",
-        "[units]\napi = \"1.4.3\"\ncore = \"2.0.0\"\n",
+        &released(&[("api", "1.4.3"), ("core", "2.0.0")]),
     );
     repo.write(
         "packages/core/package.json",
@@ -267,6 +267,29 @@ fn released_names_the_version_and_tag_of_a_single_release_as_dotenv() {
     );
 }
 
+/// The registry holds the version of an interrupted first release, as
+/// `goal` refuses one it held before: the next run tags what was published.
+#[test]
+fn interrupted_first_release_is_tagged_by_the_next_run() {
+    let repo = Repo::with(
+        CONFIG,
+        &[
+            ("package.json", &package_json("core", "1.0.0", "")),
+            ("CHANGELOG.md", "# core\n\n## 1.0.0\n\n- First.\n"),
+        ],
+    );
+    repo.write(".cutwater/versions.toml", &released(&[("core", "1.0.0")]));
+    let release = repo.commit("Release");
+    let registry = Registry::new(&[("core", &["1.0.0"])]);
+    let mut gitlab = GitLab::new();
+    gitlab.no_tag("core-v1.0.0");
+    let (create, releases) = gitlab.releases();
+    publish(&repo, &gitlab, &registry).assert().success();
+    create.expect(1).assert();
+    assert_eq!(releases.json()[0]["tag_name"], json!("core-v1.0.0"));
+    assert_eq!(releases.json()[0]["ref"], json!(release));
+}
+
 #[test]
 fn retry_publishes_only_what_is_missing() {
     let (repo, _, release) = workspace();
@@ -339,7 +362,7 @@ fn dependent_of_a_failed_unit_waits() {
 /// tag `v2.2.0`. Returns the repository and the release commit.
 fn fixed_group() -> (Repo, String) {
     let repo = Repo::with(
-        "[npm]\ndiscover = true\n\n[[group]]\nname = \"ui-kit\"\nunits = [\"ui\", \"web\"]\n",
+        "[npm]\ndiscover = true\ntag = \"{unit}-v{version}\"\n\n[[group]]\nname = \"ui-kit\"\nunits = [\"ui\", \"web\"]\ntag = \"v{version}\"\n",
         &[
             (
                 "package.json",
@@ -347,7 +370,7 @@ fn fixed_group() -> (Repo, String) {
             ),
             (
                 ".cutwater/versions.toml",
-                "[units]\nui = \"2.1.0\"\nweb = \"2.1.0\"\n",
+                &released_as("v{version}", &[("ui", "2.1.0"), ("web", "2.1.0")]),
             ),
             ("ui/package.json", &package_json("ui", "2.1.0", "")),
             ("web/package.json", &package_json("web", "2.1.0", "")),
@@ -355,7 +378,7 @@ fn fixed_group() -> (Repo, String) {
     );
     repo.write(
         ".cutwater/versions.toml",
-        "[units]\nui = \"2.2.0\"\nweb = \"2.2.0\"\n",
+        &released_as("v{version}", &[("ui", "2.2.0"), ("web", "2.2.0")]),
     );
     repo.write("ui/package.json", &package_json("ui", "2.2.0", ""));
     repo.write("web/package.json", &package_json("web", "2.2.0", ""));
@@ -409,12 +432,54 @@ fn fixed_group_is_tagged_once_complete() {
     assert_eq!(registry.versions("ui"), ["2.1.0", "2.2.0"]);
 }
 
+/// A merge request that edits the entry of one member and restores it in
+/// the next commit leaves the manifest as it was, so `check` says nothing,
+/// and the member's release commit is then the restoring one. That commit's
+/// pipeline does not publish the other members, whose release commit is
+/// another: their files here may be later than the release.
+#[test]
+fn member_of_another_release_commit_is_not_published() {
+    let (repo, release) = fixed_group();
+    let manifest = repo.read(".cutwater/versions.toml");
+    repo.write(
+        ".cutwater/versions.toml",
+        &manifest.replace(
+            "\"web\" = { version = \"2.2.0\", tag = \"v2.2.0\" }",
+            "\"web\" = { version = \"2.2.0\", seeded = true }",
+        ),
+    );
+    assert_ne!(repo.read(".cutwater/versions.toml"), manifest);
+    repo.commit("Edit the entry");
+    repo.write(".cutwater/versions.toml", &manifest);
+    repo.commit("Restore the entry");
+    repo.cutwater()
+        .args(["check", "--base", &release])
+        .assert()
+        .success();
+
+    let registry = Registry::new(&[("ui", &["2.1.0"]), ("web", &["2.1.0", "2.2.0"])]);
+    let mut gitlab = GitLab::new();
+    gitlab.no_tag("v2.2.0");
+    let writes = gitlab.no_writes();
+    publish(&repo, &gitlab, &registry)
+        .assert()
+        .code(1)
+        .stderr(contains(format!(
+            "`ui` 2.2.0 is missing from the npm registry the environment configures, but only the \
+             pipeline of its release commit {release} publishes it"
+        )));
+    for write in writes {
+        write.assert();
+    }
+    assert_eq!(registry.versions("ui"), ["2.1.0"]);
+}
+
 /// A fixed group's release notes give members with the same entry one
 /// section under all their names, and the others their own.
 #[test]
 fn fixed_group_notes_share_identical_entries() {
     let repo = Repo::with(
-        "[npm]\ndiscover = true\n\n[[group]]\nname = \"ui-kit\"\nunits = [\"docs\", \"ui\", \"web\"]\n",
+        "[npm]\ndiscover = true\ntag = \"{unit}-v{version}\"\n\n[[group]]\nname = \"ui-kit\"\nunits = [\"docs\", \"ui\", \"web\"]\ntag = \"v{version}\"\n",
         &[
             (
                 "package.json",
@@ -422,7 +487,10 @@ fn fixed_group_notes_share_identical_entries() {
             ),
             (
                 ".cutwater/versions.toml",
-                "[units]\ndocs = \"2.1.0\"\nui = \"2.1.0\"\nweb = \"2.1.0\"\n",
+                &released_as(
+                    "v{version}",
+                    &[("docs", "2.1.0"), ("ui", "2.1.0"), ("web", "2.1.0")],
+                ),
             ),
             ("docs/package.json", &package_json("docs", "2.1.0", "")),
             ("ui/package.json", &package_json("ui", "2.1.0", "")),
@@ -431,7 +499,10 @@ fn fixed_group_notes_share_identical_entries() {
     );
     repo.write(
         ".cutwater/versions.toml",
-        "[units]\ndocs = \"2.2.0\"\nui = \"2.2.0\"\nweb = \"2.2.0\"\n",
+        &released_as(
+            "v{version}",
+            &[("docs", "2.2.0"), ("ui", "2.2.0"), ("web", "2.2.0")],
+        ),
     );
     for (unit, entry) in [
         ("docs", "Document the dark theme."),
@@ -472,10 +543,10 @@ fn fixed_group_notes_share_identical_entries() {
 #[test]
 fn group_assets_of_the_same_name_are_refused() {
     let repo = Repo::with(
-        "[npm]\ndiscover = true\n\n\
+        "[npm]\ndiscover = true\ntag = \"{unit}-v{version}\"\n\n\
          [[unit]]\nname = \"ui\"\nassets = [\"ui/dist/*.tar.gz\"]\n\n\
          [[unit]]\nname = \"web\"\nassets = [\"web/dist/*.tar.gz\"]\n\n\
-         [[group]]\nname = \"kit\"\nunits = [\"ui\", \"web\"]\n",
+         [[group]]\nname = \"kit\"\nunits = [\"ui\", \"web\"]\ntag = \"v{version}\"\n",
         &[
             (
                 "package.json",
@@ -483,7 +554,7 @@ fn group_assets_of_the_same_name_are_refused() {
             ),
             (
                 ".cutwater/versions.toml",
-                "[units]\nui = \"1.0.0\"\nweb = \"1.0.0\"\n",
+                &released_as("v{version}", &[("ui", "1.0.0"), ("web", "1.0.0")]),
             ),
             ("ui/package.json", &package_json("ui", "1.0.0", "")),
             ("web/package.json", &package_json("web", "1.0.0", "")),
@@ -782,7 +853,7 @@ fn maintenance_release_is_superseded_and_prerelease_takes_its_label() {
     let (repo, _, _) = workspace();
     repo.write(
         ".cutwater/versions.toml",
-        "[units]\napi = \"1.4.4\"\ncore = \"2.0.0-beta.0\"\n",
+        &released(&[("api", "1.4.4"), ("core", "2.0.0-beta.0")]),
     );
     repo.write(
         "packages/core/package.json",
@@ -829,12 +900,12 @@ fn maintenance_release_is_superseded_and_prerelease_takes_its_label() {
 #[test]
 fn release_assets_missing_from_a_pipeline() {
     let repo = Repo::with(
-        "[npm]\ndiscover = true\n\n[[unit]]\nname = \"@acme/cli\"\nassets = [\"dist/*.tar.gz\"]\n",
+        "[npm]\ndiscover = true\ntag = \"v{version}\"\n\n[[unit]]\nname = \"@acme/cli\"\nassets = [\"dist/*.tar.gz\"]\n",
         &[
             ("package.json", &package_json("@acme/cli", "1.0.0", "")),
             (
                 ".cutwater/versions.toml",
-                "[units]\n\"@acme/cli\" = \"1.0.0\"\n",
+                &released_as("v{version}", &[("@acme/cli", "1.0.0")]),
             ),
             (
                 "CHANGELOG.md",
@@ -874,12 +945,12 @@ fn release_assets_missing_from_a_pipeline() {
 #[test]
 fn release_assets() {
     let repo = Repo::with(
-        "[npm]\ndiscover = true\n\n[[unit]]\nname = \"@acme/cli\"\nassets = [\"dist/*.tar.gz\"]\n",
+        "[npm]\ndiscover = true\ntag = \"v{version}\"\n\n[[unit]]\nname = \"@acme/cli\"\nassets = [\"dist/*.tar.gz\"]\n",
         &[
             ("package.json", &package_json("@acme/cli", "1.0.0", "")),
             (
                 ".cutwater/versions.toml",
-                "[units]\n\"@acme/cli\" = \"1.0.0\"\n",
+                &released_as("v{version}", &[("@acme/cli", "1.0.0")]),
             ),
             (
                 "CHANGELOG.md",
@@ -982,14 +1053,17 @@ fn release_assets() {
 #[test]
 fn cargo_crate() {
     let repo = Repo::with(
-        "[cargo]\ndiscover = true\n",
+        "[cargo]\ndiscover = true\ntag = \"v{version}\"\n",
         &[
             (
                 "Cargo.toml",
                 "[package]\nname = \"tool\"\nversion = \"0.2.0\"\nedition = \"2021\"\n",
             ),
             ("src/lib.rs", ""),
-            (".cutwater/versions.toml", "[units]\ntool = \"0.2.0\"\n"),
+            (
+                ".cutwater/versions.toml",
+                &released_as("v{version}", &[("tool", "0.2.0")]),
+            ),
             (
                 "CHANGELOG.md",
                 "# tool\n\n## 0.2.0\n\n### Minor Changes\n\n- Add.\n",
@@ -1066,7 +1140,7 @@ fn own_release_goes_ahead_of_an_earlier_missing_one() {
     let (repo, _, first_release) = workspace();
     repo.write(
         ".cutwater/versions.toml",
-        "[units]\napi = \"1.4.3\"\ncore = \"2.0.1\"\n",
+        &released(&[("api", "1.4.3"), ("core", "2.0.1")]),
     );
     repo.write(
         "packages/core/package.json",
@@ -1106,7 +1180,7 @@ fn scoped_tags_with_their_release_prove_publication() {
             ("package.json", &package_json("@acme/core", "2.0.0", "")),
             (
                 ".cutwater/versions.toml",
-                "[units]\n\"@acme/core\" = \"2.0.0\"\n",
+                &released_as("{unit}@{version}", &[("@acme/core", "2.0.0")]),
             ),
             ("CHANGELOG.md", "# @acme/core\n\n## 2.0.0\n\n- Core.\n"),
         ],
@@ -1149,7 +1223,7 @@ fn dependent_waits_for_a_missing_earlier_release() {
     let (repo, _, first_release) = workspace();
     repo.write(
         ".cutwater/versions.toml",
-        "[units]\napi = \"1.4.4\"\ncore = \"2.0.0\"\n",
+        &released(&[("api", "1.4.4"), ("core", "2.0.0")]),
     );
     repo.write(
         "packages/api/package.json",
@@ -1302,7 +1376,7 @@ fn group_rules_need_a_project_shared_with_the_group() {
 #[test]
 fn missing_maven_is_named_before_anything_is_published() {
     let repo = Repo::with(
-        "[maven]\ndiscover = true\n",
+        "[maven]\ndiscover = true\ntag = \"{unit}-v{version}\"\n",
         &[(
             ".cutwater/versions.toml",
             "[units]\nbilling = { version = \"1.3.0\", seeded = true }\n\
@@ -1314,7 +1388,7 @@ fn missing_maven_is_named_before_anything_is_published() {
     repo.commit("maven units");
     repo.write(
         ".cutwater/versions.toml",
-        "[units]\nbilling = \"1.4.0\"\nledger = { version = \"2.1.0\", seeded = true }\n\
+        "[units]\nbilling = { version = \"1.4.0\", tag = \"billing-v1.4.0\" }\nledger = { version = \"2.1.0\", seeded = true }\n\
          orders = { version = \"0.4.0\", seeded = true }\n",
     );
     common::maven::Units {
@@ -1354,7 +1428,8 @@ fn missing_maven_is_named_before_anything_is_published() {
 }
 
 /// The registry timeout the tests of the wait run with.
-const SHORT_WAIT: &str = "[npm]\ndiscover = true\n\n[publish]\nregistry-timeout = 1\n";
+const SHORT_WAIT: &str =
+    "[npm]\ndiscover = true\ntag = \"{unit}-v{version}\"\n\n[publish]\nregistry-timeout = 1\n";
 
 /// A registry that lists a version only after a later unit is published
 /// holds up nothing: every unit is published first, and one wait for all of
@@ -1550,8 +1625,9 @@ fn job_started(ago: u64, offset: bool) -> String {
 #[test]
 fn wait_for_the_registries_ends_before_the_job_s_timeout() {
     for offset in [false, true] {
-        let (repo, _, _) =
-            workspace_with("[npm]\ndiscover = true\n\n[publish]\nregistry-timeout = 600\n");
+        let (repo, _, _) = workspace_with(
+            "[npm]\ndiscover = true\ntag = \"{unit}-v{version}\"\n\n[publish]\nregistry-timeout = 600\n",
+        );
         let registry = Registry::new(&[("core", &["1.0.0"]), ("api", &["1.4.2"])]);
         registry.unlisted("core");
         let mut gitlab = GitLab::new();
@@ -1704,7 +1780,7 @@ fn crate_workspace(package: &str, crates: &[(&str, &[&str])]) -> Repo {
         )
     };
     let mut files = Vec::new();
-    let mut versions = "[units]\n".to_string();
+    let mut versions = Vec::new();
     for (name, depends) in crates {
         let dependencies: String = depends
             .iter()
@@ -1716,7 +1792,7 @@ fn crate_workspace(package: &str, crates: &[(&str, &[&str])]) -> Repo {
             format!("{name}/CHANGELOG.md"),
             format!("# {name}\n\n## 0.2.0\n\n### Minor Changes\n\n- Add.\n"),
         ));
-        versions.push_str(&format!("{name} = \"0.2.0\"\n"));
+        versions.push((*name, "0.2.0"));
     }
     let members: Vec<String> = crates
         .iter()
@@ -1729,13 +1805,13 @@ fn crate_workspace(package: &str, crates: &[(&str, &[&str])]) -> Repo {
             members.join(", ")
         ),
     ));
-    files.push((".cutwater/versions.toml".to_string(), versions));
+    files.push((".cutwater/versions.toml".to_string(), released(&versions)));
     let files: Vec<(&str, &str)> = files
         .iter()
         .map(|(path, content)| (path.as_str(), content.as_str()))
         .collect();
     let repo = Repo::with(
-        "[cargo]\ndiscover = true\n\n[publish]\nregistry-timeout = 1\n",
+        "[cargo]\ndiscover = true\ntag = \"{unit}-v{version}\"\n\n[publish]\nregistry-timeout = 1\n",
         &files,
     );
     repo.run("cargo", &["generate-lockfile", "--offline"]);
@@ -2487,7 +2563,7 @@ fn tool_released_after_lib() -> (Repo, String) {
     );
     repo.write(
         ".cutwater/versions.toml",
-        "[units]\nlib = \"0.2.0\"\ntool = \"0.3.0\"\n",
+        &released(&[("lib", "0.2.0"), ("tool", "0.3.0")]),
     );
     repo.write(
         "tool/CHANGELOG.md",
@@ -2647,7 +2723,7 @@ fn failed_publication_does_not_prolong_the_wait() {
 }
 
 /// [`CONFIG`] with the npm token named by its variable.
-const TOKEN_CONFIG: &str = "[npm]\ndiscover = true\ntoken-variable = \"CUTWATER_TEST_NPM_TOKEN\"\n";
+const TOKEN_CONFIG: &str = "[npm]\ndiscover = true\ntag = \"{unit}-v{version}\"\ntoken-variable = \"CUTWATER_TEST_NPM_TOKEN\"\n";
 const NPM_TOKEN_VALUE: &str = "npm_Zx8Qv1sEcReTtOkEnVaLuE0123456789abcd";
 /// The one line npm's temporary user configuration may hold.
 const NPMRC_LINE: &str = "//registry.npmjs.org/:_authToken=${CUTWATER_TEST_NPM_TOKEN}";
@@ -2855,7 +2931,7 @@ fn unset_npm_token_variable_publishes_nothing() {
 #[test]
 fn required_files_missing_from_the_packed_archive() {
     let (repo, _, _) = workspace_with(
-        "[npm]\ndiscover = true\n\n[[unit]]\nname = \"api\"\n\
+        "[npm]\ndiscover = true\ntag = \"{unit}-v{version}\"\n\n[[unit]]\nname = \"api\"\n\
          required-files = [\"package.json\", \"dist/index.js\", \"prebuilds/linux-x64/api.node\"]\n",
     );
     // What a pipeline builds is not committed.
@@ -2907,13 +2983,13 @@ fn required_files_missing_from_the_packed_archive() {
 #[test]
 fn release_assets_named_with_the_version() {
     let repo = Repo::with(
-        "[npm]\ndiscover = true\n\n[[unit]]\nname = \"@acme/cli\"\n\
+        "[npm]\ndiscover = true\ntag = \"v{version}\"\n\n[[unit]]\nname = \"@acme/cli\"\n\
          assets = [\"dist/cli-{version}-linux.tar.gz\", \"dist/{version}/SHA256SUMS\"]\n",
         &[
             ("package.json", &package_json("@acme/cli", "1.0.0", "")),
             (
                 ".cutwater/versions.toml",
-                "[units]\n\"@acme/cli\" = \"1.0.0\"\n",
+                &released_as("v{version}", &[("@acme/cli", "1.0.0")]),
             ),
             (
                 "CHANGELOG.md",
@@ -3027,14 +3103,14 @@ fn token_follows_a_scoped_package_only_to_the_registry_of_its_scope() {
         &[
             (
                 ".cutwater/versions.toml",
-                "[units]\n\"@acme/api\" = \"1.0.0\"\n",
+                &released_as("v{version}", &[("@acme/api", "1.0.0")]),
             ),
             ("package.json", &package_json("@acme/api", "1.0.0", "")),
         ],
     );
     repo.write(
         ".cutwater/versions.toml",
-        "[units]\n\"@acme/api\" = \"1.1.0\"\n",
+        &released_as("v{version}", &[("@acme/api", "1.1.0")]),
     );
     repo.write("package.json", &package_json("@acme/api", "1.1.0", ""));
     repo.write(
@@ -3169,14 +3245,17 @@ fn npm_s_credentials_reach_only_the_commands_that_use_them() {
 #[test]
 fn cargo_receives_no_credentials_of_npm() {
     let repo = Repo::with(
-        "[cargo]\ndiscover = true\n\n[npm]\ntoken-variable = \"CUTWATER_TEST_NPM_TOKEN\"\n",
+        "[cargo]\ndiscover = true\ntag = \"v{version}\"\n\n[npm]\ntoken-variable = \"CUTWATER_TEST_NPM_TOKEN\"\n",
         &[
             (
                 "Cargo.toml",
                 "[package]\nname = \"tool\"\nversion = \"0.2.0\"\nedition = \"2021\"\n",
             ),
             ("src/lib.rs", ""),
-            (".cutwater/versions.toml", "[units]\ntool = \"0.2.0\"\n"),
+            (
+                ".cutwater/versions.toml",
+                &released_as("v{version}", &[("tool", "0.2.0")]),
+            ),
             ("CHANGELOG.md", "# tool\n\n## 0.2.0\n\n- Add.\n"),
         ],
     );
@@ -3213,7 +3292,7 @@ fn cargo_receives_no_credentials_of_npm() {
 #[test]
 fn run_that_already_failed_packs_nothing() {
     let (repo, _, _) = workspace_with(
-        "[npm]\ndiscover = true\n\n[[unit]]\nname = \"api\"\nassets = [\"out/*.tgz\"]\n",
+        "[npm]\ndiscover = true\ntag = \"{unit}-v{version}\"\n\n[[unit]]\nname = \"api\"\nassets = [\"out/*.tgz\"]\n",
     );
     repo.write(
         "packages/api/package.json",
@@ -3266,4 +3345,63 @@ fn every_package_is_packed_and_checked_before_the_first_publication() {
     // `core`, whose turn comes first, was packed and not published.
     assert!(!registry.queries().contains("npm publish"));
     assert_eq!(repo.read("packed"), "core\n");
+}
+
+/// The tools under test get no credential of the machine's user, and their
+/// cargo goes through a proxy that nothing listens on, as their npm does:
+/// cargo's offline mode is one variable, which a test of a registry on the
+/// machine turns off.
+#[test]
+fn tools_under_test_get_no_credentials_and_a_dead_proxy() {
+    let repo = Repo::new();
+    let cargo = repo.tool("cargo");
+    let set: std::collections::BTreeMap<_, _> = cargo.get_envs().collect();
+    let value = |name: &str| set.get(std::ffi::OsStr::new(name)).copied();
+    let proxy = std::ffi::OsStr::new("http://127.0.0.1:9/");
+    assert_eq!(value("CARGO_HTTP_PROXY"), Some(Some(proxy)));
+    for local in ["NO_PROXY", "no_proxy"] {
+        assert_eq!(
+            value(local),
+            Some(Some(std::ffi::OsStr::new("127.0.0.1,localhost,::1"))),
+            "{local}"
+        );
+    }
+    // Removed from what the process inherits.
+    for credential in ["CARGO_REGISTRY_TOKEN", "CARGO_REGISTRY_CREDENTIAL_PROVIDER"] {
+        assert_eq!(value(credential), Some(None), "{credential}");
+    }
+}
+
+/// A crate that no fixture keeps from crates.io, with cargo's offline mode
+/// off and a token, still cannot be published from a test: cargo does not
+/// get past the proxy.
+#[test]
+fn cargo_under_test_cannot_reach_crates_io() {
+    let repo = Repo::with(
+        "",
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"cutwater-test-unpublishable\"\nversion = \"0.1.0\"\n\
+                 edition = \"2021\"\ndescription = \"A test crate.\"\nlicense = \"MIT\"\n",
+            ),
+            ("src/lib.rs", ""),
+        ],
+    );
+    let home = tempfile::tempdir().unwrap();
+    let out = repo
+        .tool("cargo")
+        .args(["publish", "--no-verify", "--allow-dirty"])
+        .env("CARGO_HOME", home.path())
+        .env("CARGO_NET_OFFLINE", "false")
+        .env("CARGO_NET_RETRY", "0")
+        .env("CARGO_REGISTRY_TOKEN", "not-a-token")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("failed to update registry `crates-io`") && stderr.contains("127.0.0.1"),
+        "{stderr}"
+    );
 }

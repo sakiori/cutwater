@@ -1,6 +1,7 @@
 //! The only place that runs `git`: the installed git, as a subprocess, whose
 //! failures become [`GitError`]s naming the command and carrying git's message.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
@@ -64,9 +65,11 @@ impl Output {
 }
 
 /// The variables that point git at a repository, an index or a working
-/// tree, as `git rev-parse --local-env-vars` lists them, without the
-/// configuration ones; a git hook, for one, runs with `GIT_DIR` set. The
-/// installed git names them, because the set differs between versions.
+/// tree, as `git rev-parse --local-env-vars` lists them; a git hook, for
+/// one, runs with `GIT_DIR` or `GIT_INDEX_FILE` set. The configuration ones
+/// among them stay: they point at no repository, and a pipeline may give git
+/// `safe.directory` or a credential through them. The installed git names
+/// the variables, because the set differs between versions.
 fn location_variables() -> &'static [String] {
     static VARIABLES: OnceLock<Vec<String>> = OnceLock::new();
     VARIABLES.get_or_init(|| {
@@ -208,13 +211,45 @@ impl Git {
     }
 
     /// Checks `commit` out into a new linked working tree at `path`,
-    /// without a branch. Files tracked by Git LFS keep their pointers.
+    /// without a branch. Files tracked by Git LFS keep their pointers, and
+    /// no hook of the clone runs for a tree that is not its user's.
+    ///
+    /// The new tree has an index of its own. A caller's `GIT_INDEX_FILE`, as
+    /// a `pre-commit` hook gets it, names the one of the commit being made,
+    /// which git would fill with the new tree instead; so the caller's
+    /// [`location_variables`] only tell which repository it is, and the
+    /// checkout runs without them. It is complete also where the caller's
+    /// working tree is a sparse one, whose patterns git would copy.
     pub fn add_worktree(&self, path: &Path, commit: &str) -> Result<()> {
         let path = path
             .to_str()
             .context("the scratch directory's path is not UTF-8")?;
-        self.checked_bytes(
-            &["worktree", "add", "--detach", path, commit],
+        let repository = self.run(&["rev-parse", "--git-common-dir"])?;
+        // git gives it relative to the directory it ran in.
+        let repository = self.dir.join(repository.trim_end_matches('\n'));
+        let repository = std::path::absolute(&repository)
+            .with_context(|| format!("cannot resolve {}", repository.display()))?;
+        let repository = repository
+            .to_str()
+            .context("the path of the git directory is not UTF-8")?;
+        let elsewhere = Git {
+            dir: self.dir.clone(),
+            made: true,
+        };
+        elsewhere.checked_bytes(
+            &[
+                "--git-dir",
+                repository,
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "core.sparseCheckout=false",
+                "worktree",
+                "add",
+                "--detach",
+                path,
+                commit,
+            ],
             &[("GIT_LFS_SKIP_SMUDGE", "1")],
         )?;
         Ok(())
@@ -268,6 +303,38 @@ impl Git {
             return Ok(None);
         }
         Ok(Some(self.run(&["cat-file", "blob", &spec])?))
+    }
+
+    /// The project's tags, each with the commit it points at: those of the
+    /// remote `origin`, asked now, so that a clone that fetched no tags or
+    /// old ones sees them all, or the repository's own where it has no such
+    /// remote.
+    pub fn project_tags(&self) -> Result<BTreeMap<String, String>> {
+        let remote = if self.raw(&["remote", "get-url", "origin"])?.success() {
+            "origin"
+        } else {
+            "."
+        };
+        let listing = self
+            .run(&["ls-remote", "--tags", remote])
+            .with_context(|| match remote {
+                "origin" => "cannot list the tags of `origin`",
+                _ => "cannot list the repository's tags",
+            })?;
+        let mut tags = BTreeMap::new();
+        for line in listing.lines() {
+            let Some((object, name)) = line.split_once('\t') else {
+                continue;
+            };
+            let Some(name) = name.strip_prefix("refs/tags/") else {
+                continue;
+            };
+            // An annotated tag is listed twice: as the tag object, and with
+            // `^{}` as the commit it names, which comes second.
+            let name = name.strip_suffix("^{}").unwrap_or(name);
+            tags.insert(name.to_string(), object.to_string());
+        }
+        Ok(tags)
     }
 
     /// Whether the repository is a shallow clone.
