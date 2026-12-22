@@ -165,6 +165,9 @@ pub struct GitLab {
     server: String,
     project: String,
     token_variable: String,
+    token: Token,
+    /// The PEM certificates to trust besides the system's.
+    ca: Option<Vec<u8>>,
 }
 
 impl GitLab {
@@ -186,6 +189,7 @@ impl GitLab {
         if !secure {
             builder.insecure();
         }
+        let mut ca = None;
         if let Some(file) = &connection.ca_file {
             let pem = std::fs::read(file)
                 .with_context(|| format!("cannot read {TLS_CA_FILE_VARIABLE}, {file}"))?;
@@ -193,6 +197,7 @@ impl GitLab {
                 format!("{TLS_CA_FILE_VARIABLE}, {file}, holds no PEM certificates")
             })?;
             builder.cert_custom(bundle);
+            ca = Some(pem);
         }
         let client = builder.build().map_err(|err| {
             let refused = match &err {
@@ -214,7 +219,54 @@ impl GitLab {
             server: server.to_string(),
             project: connection.project,
             token_variable: connection.token_variable,
+            token: connection.token,
+            ca,
         })
+    }
+
+    /// The content at `url` of this instance. GitLab may answer with the
+    /// address of its object storage, which the bot token never reaches: the
+    /// `gitlab` crate would send it there too.
+    fn download(&self, url: &str) -> Result<Vec<u8>> {
+        let mut builder = reqwest::blocking::Client::builder()
+            .user_agent(concat!("cutwater/", env!("CARGO_PKG_VERSION")))
+            .redirect(reqwest::redirect::Policy::none());
+        for certificate in self
+            .ca
+            .iter()
+            .map(|pem| reqwest::Certificate::from_pem_bundle(pem))
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter()
+            .flatten()
+        {
+            builder = builder.add_root_certificate(certificate);
+        }
+        let client = builder.build()?;
+        let mut response = client
+            .get(url)
+            .header("PRIVATE-TOKEN", self.token.0.as_str())
+            .send()
+            .map_err(reqwest::Error::without_url)?;
+        if response.status().is_redirection() {
+            let stored = response
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|location| location.to_str().ok())
+                .and_then(|location| response.url().join(location).ok())
+                .context("GitLab redirects to no address")?;
+            // The address grants access by itself, so no message holds it.
+            response = client
+                .get(stored)
+                .send()
+                .map_err(reqwest::Error::without_url)?;
+        }
+        if !response.status().is_success() {
+            bail!("the answer is {}", response.status());
+        }
+        Ok(response
+            .bytes()
+            .map_err(reqwest::Error::without_url)?
+            .to_vec())
     }
 
     fn project(&self) -> NameOrId<'_> {
@@ -860,6 +912,13 @@ impl Forge for GitLab {
         Ok(files)
     }
 
+    fn package_file(&self, package: &str, version: &str, file: &str) -> Result<Vec<u8>> {
+        self.download(&self.package_file_url(package, version, file))
+            .with_context(|| {
+                format!("cannot download `{file}` of the generic package `{package}` {version}")
+            })
+    }
+
     fn upload_package_file(
         &self,
         package: &str,
@@ -1447,6 +1506,48 @@ mod tests {
         );
         assert!(!pipeline.finished());
         assert_eq!(forge.latest_pipeline("bbb", "main").unwrap(), None);
+    }
+
+    /// A file that GitLab keeps in object storage is fetched there without
+    /// the bot token.
+    #[test]
+    fn package_file_from_object_storage() {
+        let (mut server, forge) = forge();
+        let mut storage = Server::new();
+        let stored = storage
+            .mock("GET", "/bucket/file?signature=x")
+            .match_header("private-token", Matcher::Missing)
+            .with_body("content")
+            .create();
+        server
+            .mock(
+                "GET",
+                "/api/v4/projects/7/packages/generic/cli/1.0.0/SHA256SUMS",
+            )
+            .match_header("private-token", TOKEN)
+            .with_status(302)
+            .with_header(
+                "location",
+                &format!("{}/bucket/file?signature=x", storage.url()),
+            )
+            .create();
+        let file = forge.package_file("cli", "1.0.0", "SHA256SUMS").unwrap();
+        assert_eq!(file, b"content");
+        stored.assert();
+        server
+            .mock("GET", "/api/v4/projects/7/packages/generic/cli/1.0.0/gone")
+            .with_status(404)
+            .create();
+        let problem = format!(
+            "{:#}",
+            forge.package_file("cli", "1.0.0", "gone").unwrap_err()
+        );
+        assert!(
+            problem.contains(
+                "cannot download `gone` of the generic package `cli` 1.0.0: the answer is 404"
+            ),
+            "{problem}"
+        );
     }
 
     #[test]

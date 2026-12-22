@@ -1004,6 +1004,10 @@ fn release_assets() {
         "PUT",
         "/api/v4/projects/7/packages/generic/-acme-cli/1.0.0/cli-macos.tar.gz",
     );
+    let (_, sums) = gitlab.capture(
+        "PUT",
+        "/api/v4/projects/7/packages/generic/-acme-cli/1.0.0/SHA256SUMS",
+    );
     let (create, releases) = gitlab.releases();
     let assert = publish(&repo, &gitlab, &registry)
         .arg("--json")
@@ -1011,6 +1015,11 @@ fn release_assets() {
         .success();
     upload.expect(1).assert();
     assert_eq!(uploads.raw(), [b"macos".to_vec()]);
+    let macos = cutwater::assets::sha256(b"macos");
+    assert_eq!(
+        sums.raw(),
+        [format!("{linux}  cli-linux.tar.gz\n{macos}  cli-macos.tar.gz\n").into_bytes()]
+    );
     create.expect(1).assert();
     let url = |file: &str| {
         format!(
@@ -1025,6 +1034,8 @@ fn release_assets() {
              "direct_asset_path": "/cli-linux.tar.gz", "link_type": "package"},
             {"name": "cli-macos.tar.gz", "url": url("cli-macos.tar.gz"),
              "direct_asset_path": "/cli-macos.tar.gz", "link_type": "package"},
+            {"name": "SHA256SUMS", "url": url("SHA256SUMS"),
+             "direct_asset_path": "/SHA256SUMS", "link_type": "package"},
         ]})
     );
     assert_eq!(releases.json()[0]["ref"], json!(release));
@@ -1044,7 +1055,8 @@ fn release_assets() {
         assets,
         [
             pair("cli-linux.tar.gz", "present"),
-            pair("cli-macos.tar.gz", "uploaded")
+            pair("cli-macos.tar.gz", "uploaded"),
+            pair("SHA256SUMS", "uploaded")
         ]
     );
     assert_eq!(states(&record), [pair("@acme/cli", "present")]);
@@ -2984,7 +2996,7 @@ fn required_files_missing_from_the_packed_archive() {
 fn release_assets_named_with_the_version() {
     let repo = Repo::with(
         "[npm]\ndiscover = true\ntag = \"v{version}\"\n\n[[unit]]\nname = \"@acme/cli\"\n\
-         assets = [\"dist/cli-{version}-linux.tar.gz\", \"dist/{version}/SHA256SUMS\"]\n",
+         assets = [\"dist/cli-{version}-linux.tar.gz\", \"dist/{version}/notes.txt\"]\n",
         &[
             ("package.json", &package_json("@acme/cli", "1.0.0", "")),
             (
@@ -3007,27 +3019,28 @@ fn release_assets_named_with_the_version() {
         .assert()
         .code(1)
         .stderr(contains(
-            "the asset pattern `dist/{version}/SHA256SUMS`, `dist/1.0.0/SHA256SUMS` for this \
+            "the asset pattern `dist/{version}/notes.txt`, `dist/1.0.0/notes.txt` for this \
              release, of unit `@acme/cli` matches no file",
         ));
     for mock in writes {
         mock.assert();
     }
 
-    repo.write("dist/1.0.0/SHA256SUMS", "sums");
+    repo.write("dist/1.0.0/notes.txt", "notes");
     let mut gitlab = GitLab::new();
     gitlab.no_tag("v1.0.0");
     gitlab.get("/api/v4/projects/7/packages", "[]");
     let generic = "/api/v4/projects/7/packages/generic/-acme-cli/1.0.0";
     let (archive, _) = gitlab.capture("PUT", &format!("{generic}/cli-1.0.0-linux.tar.gz"));
-    let (sums, _) = gitlab.capture("PUT", &format!("{generic}/SHA256SUMS"));
+    let (notes, _) = gitlab.capture("PUT", &format!("{generic}/notes.txt"));
+    gitlab.capture("PUT", &format!("{generic}/SHA256SUMS"));
     gitlab.releases();
     let assert = publish(&repo, &gitlab, &registry)
         .arg("--json")
         .assert()
         .success();
     archive.expect(1).assert();
-    sums.expect(1).assert();
+    notes.expect(1).assert();
     let record = record(&assert.get_output().stdout);
     let assets: Vec<&str> = record["assets"]
         .as_array()
@@ -3035,7 +3048,10 @@ fn release_assets_named_with_the_version() {
         .iter()
         .map(|asset| asset["file"].as_str().unwrap())
         .collect();
-    assert_eq!(assets, ["cli-1.0.0-linux.tar.gz", "SHA256SUMS"]);
+    assert_eq!(
+        assets,
+        ["cli-1.0.0-linux.tar.gz", "notes.txt", "SHA256SUMS"]
+    );
 }
 
 /// A project that kept its registry in `~/.npmrc` and names no registry in

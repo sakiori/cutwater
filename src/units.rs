@@ -262,7 +262,9 @@ impl Units {
                 }
                 None => registry_name(name),
             };
-            let assets = settings.and_then(|s| s.assets.clone()).unwrap_or_default();
+            let assets = settings
+                .map(UnitSettings::asset_patterns)
+                .unwrap_or_default();
             if let Some(problem) = assets
                 .iter()
                 .find_map(|pattern| asset_pattern_problem(pattern))

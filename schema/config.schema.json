@@ -297,7 +297,7 @@
           ]
         },
         "assets": {
-          "description": "Patterns of the release assets, relative to the repository root, in\nglob syntax: files that CI builds before `publish`, which uploads\nthem to the project's generic package registry and links them from\nthe release. Every pattern must match a file. `{version}` stands for\nthe version the unit releases, so that a pattern can name one file,\nand a character class for one character of a name, never for a `/`.\nA change holds from the unit's next release on.",
+          "description": "Patterns of the release assets, relative to the repository root, in\nglob syntax: files that CI builds before `publish`, which uploads\nthem to the project's generic package registry and links them from\nthe release. Every pattern must match a file. `{version}` stands for\nthe version the unit releases, so that a pattern can name one file,\nand a character class for one character of a name, never for a `/`.\nA change holds from the unit's next release on.\n`publish` writes `SHA256SUMS` over the files itself, so no pattern\nnames it or its signature, `SHA256SUMS.sigstore.json`.",
           "type": [
             "array",
             "null"

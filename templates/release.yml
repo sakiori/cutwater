@@ -89,6 +89,16 @@ spec:
         CARGO_REGISTRY_TOKEN, or `trusted-publishing`, with the job's ID token for
         crates.io, which `cutwater publish` exchanges for a crates.io token before
         it publishes the first crate, and revokes once it published the last.
+    sign-checksums:
+      type: boolean
+      default: false
+      description: >-
+        Whether `cutwater-publish` signs the SHA256SUMS of every release that has
+        files, before it publishes anything: with cosign, which it downloads at a
+        pinned version, and an ID token of the job. The signature is the release's
+        file SHA256SUMS.sigstore.json, a Sigstore bundle whose certificate names
+        the including project's pipeline. Sigstore's public instance accepts the
+        ID tokens of GitLab.com.
     download-url:
       default: https://gitlab.com/api/v4/projects/sakiori-oss%2Fcutwater/packages/generic/cutwater
       regex: ^https?://[^'\s]+$
@@ -263,15 +273,29 @@ spec:
         echo "installed $cutwater_reported for $cutwater_install_target, signed by cutwater's release pipeline"
       }
 
-      # `cutwater publish`, whose record becomes cutwater-publish.json once it
-      # ends, so that no package takes the file in while it runs.
+      # <sign the checksums> <cosign url>: `cutwater publish`, whose record
+      # becomes cutwater-publish.json once it ends, so that no package takes
+      # the file in while it runs. With `true` it signs the checksums of what
+      # this commit releases; a commit that releases nothing needs no cosign.
       cutwater_publish() {
         cutwater_record="$CUTWATER_HOME/publish.json"
-        if cutwater publish --json > "$cutwater_record"; then
+        cutwater_signs=""
+        if [ "$1" = true ]; then
+          cutwater_signs=$(cutwater released) || return
+        fi
+        if [ -n "$cutwater_signs" ]; then
+          cutwater_publish_target=$(cutwater_target) || return 1
+          cutwater_cosign "$2" "$cutwater_publish_target" "$CUTWATER_HOME" || return 1
+          set -- --sign-with "$CUTWATER_HOME/cosign"
+        else
+          set --
+        fi
+        if cutwater publish --json "$@" > "$cutwater_record"; then
           cutwater_result=0
         else
           cutwater_result=$?
         fi
+        rm -f "$CUTWATER_HOME/cosign"
         cp "$cutwater_record" cutwater-publish.json
         return "$cutwater_result"
       }
@@ -338,6 +362,7 @@ cutwater-publish:
     - .cutwater-tool
     - .cutwater-npm-$[[ inputs.npm-auth ]]
     - .cutwater-crates-io-$[[ inputs.crates-io-auth ]]
+    - .cutwater-sign-checksums-$[[ inputs.sign-checksums ]]
   stage: $[[ inputs.publish-stage ]]
   tags: $[[ inputs.publish-tags ]]
   timeout: $[[ inputs.publish-timeout ]]
@@ -352,14 +377,14 @@ cutwater-publish:
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
   script:
     - $[[ inputs.prepare ]]
-    - cutwater_publish
+    - cutwater_publish '$[[ inputs.sign-checksums ]]' '$[[ inputs.cosign-url ]]'
   artifacts:
     when: always
     paths:
       - cutwater-publish.json
 
 # Default branch pipelines: whether the pipeline releases its commit, as a
-# dotenv report for the project's jobs that build, sign or take a release.
+# dotenv report for the project's jobs that build or take a release.
 # CUTWATER_RELEASED is `true` in the push pipeline of a commit that
 # `cutwater released` names units for, and `false` in every other pipeline;
 # with it come CUTWATER_RELEASED_VERSION and CUTWATER_RELEASED_TAG when the
@@ -414,7 +439,8 @@ cutwater-released:
         esac
       fi
 
-# The ID tokens of each way to authenticate; a job asks only for those it uses.
+# The ID tokens of each way to authenticate and of the signature; a job asks
+# only for those it uses.
 .cutwater-npm-token:
   variables: {}
 
@@ -432,3 +458,13 @@ cutwater-released:
   id_tokens:
     CRATES_IO_ID_TOKEN:
       aud: crates.io
+
+# cosign has a token of its own, so that npm, which reads SIGSTORE_ID_TOKEN,
+# never receives it.
+.cutwater-sign-checksums-false:
+  variables: {}
+
+.cutwater-sign-checksums-true:
+  id_tokens:
+    COSIGN_ID_TOKEN:
+      aud: sigstore

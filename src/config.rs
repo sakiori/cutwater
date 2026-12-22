@@ -292,7 +292,10 @@ pub struct UnitSettings {
     /// the version the unit releases, so that a pattern can name one file,
     /// and a character class for one character of a name, never for a `/`.
     /// A change holds from the unit's next release on.
-    pub assets: Option<Vec<String>>,
+    /// `publish` writes `SHA256SUMS` over the files itself, so no pattern
+    /// names it or its signature, `SHA256SUMS.sigstore.json`.
+    #[schemars(with = "Option<Vec<String>>")]
+    pub assets: Option<Vec<Spanned<String>>>,
     /// Files the published package of an npm unit must hold, relative to
     /// the package's root, with `/` separators and without patterns: files
     /// that CI builds or stages before `publish`. `publish` looks for them
@@ -304,6 +307,17 @@ pub struct UnitSettings {
     /// unit's name with every other character replaced by `-`. A change
     /// holds from the unit's next release on.
     pub registry_name: Option<String>,
+}
+
+impl UnitSettings {
+    /// The patterns of the unit's release assets, as written.
+    pub fn asset_patterns(&self) -> Vec<String> {
+        self.assets
+            .iter()
+            .flatten()
+            .map(|pattern| pattern.get_ref().clone())
+            .collect()
+    }
 }
 
 /// A fixed group: two or more units that always share one version.
@@ -426,6 +440,28 @@ impl Config {
                     "{CONFIG_FILE}, line {line}: repository check `{name}` names no `steps`; \
                      name `check`, `goal` or both"
                 );
+            }
+        }
+        for unit in &config.units {
+            for pattern in unit.assets.iter().flatten() {
+                if let Some(name) = crate::assets::names_a_written_file(pattern.get_ref()) {
+                    let signed = if name == crate::assets::SIGNATURE {
+                        ", and signs it where the CI component's input `sign-checksums` asks for it"
+                    } else {
+                        ""
+                    };
+                    bail!(
+                        "{CONFIG_FILE}, line {}: the `assets` of unit `{}` list `{}`, but \
+                         `publish` writes {} over the release's files itself{signed}; remove \
+                         `{}` from this line, the job that makes the file, and from `assets` \
+                         every other file that job makes",
+                        config.line(pattern),
+                        unit.name.get_ref(),
+                        pattern.get_ref(),
+                        crate::assets::CHECKSUMS,
+                        pattern.get_ref()
+                    );
+                }
             }
         }
         if config.publish.registry_timeout == 0 {

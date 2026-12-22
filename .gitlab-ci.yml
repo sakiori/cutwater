@@ -20,9 +20,9 @@
 # - A pipeline of the default branch runs cutwater-mr, which keeps the
 #   release merge request, and cutwater-publish. In the push pipeline of a
 #   release commit, which `cutwater released` names in cutwater-released, the
-#   four targets are built, SHA256SUMS over their archives is signed, and
-#   cutwater-publish publishes the crate, the npm packages and the archives,
-#   then tags the commit <version> and creates the GitLab Release. Any other
+#   four targets are built, and cutwater-publish signs SHA256SUMS over their
+#   archives, publishes the crate, the npm packages and the archives, then
+#   tags the commit <version> and creates the GitLab Release. Any other
 #   default branch pipeline, a later commit's or one scheduled or started by
 #   hand or by the API, even on the release commit, builds, signs and stages
 #   nothing; its cutwater-publish checks that releases are published, and
@@ -102,6 +102,7 @@ include:
         - saas-linux-small-amd64
       npm-auth: trusted-publishing
       crates-io-auth: trusted-publishing
+      sign-checksums: true
 
 # A newer commit cancels no merge request pipeline and no pipeline started by
 # hand, as before the flow. The flow itself keeps a newer commit from
@@ -116,7 +117,6 @@ workflow:
 stages:
   - build
   - test
-  - sign
   - deploy
 
 variables:
@@ -256,7 +256,7 @@ tool:
     expire_in: 30 days
 
 # Whether the pipeline releases its commit: the component's job, whose
-# CUTWATER_RELEASED carries the answer to the release builds, sign and
+# CUTWATER_RELEASED carries the answer to the release builds and
 # cutwater-publish, which alone depend on it. The component puts it in the
 # stage .pre; here it runs the executable of the tool job, so after that job
 # and in its stage. It deepens a shallow clone from origin, which can fail on
@@ -291,16 +291,19 @@ cutwater-goal:
     - !reference [.tools, before_script]
     - !reference [.cutwater-tool, before_script]
 
-# Publication takes the signed archives, which only the push pipeline of the
-# release commit has; any other pipeline's cutwater-publish stages nothing
-# (stage-npm.sh) and only checks: it passes where the release's tag and
-# Release exist and fails where the release is unpublished, as its assets
-# are missing. npm publishes with the flow's Node.js.
+# Publication takes the release archives, which only the push pipeline of the
+# release commit has, and signs their checksums; any other pipeline's
+# cutwater-publish stages nothing (stage-npm.sh) and only checks: it passes
+# where the release's tag and Release exist and fails where the release is
+# unpublished, as its assets are missing. npm publishes with the flow's
+# Node.js.
 cutwater-publish:
   needs:
     - job: tool
     - job: cutwater-released
-    - job: sign
+    - job: build-linux
+      optional: true
+    - job: build-darwin
       optional: true
   variables:
     SAKIORI_CI_TOOLS: node
@@ -308,15 +311,15 @@ cutwater-publish:
     - !reference [.tools, before_script]
     - !reference [.cutwater-tool, before_script]
 
-# The release builds and sign work only in the push pipeline of a commit that
-# releases cutwater, as cutwater-released says, and in the release merge
-# request's pipeline, which builds for cutwater-goal. They take the rule and
-# the first line of their script from the component's .cutwater-release: the
-# rule creates them in default branch pipelines only for a push that changes
+# The release builds work only in the push pipeline of a commit that releases
+# cutwater, as cutwater-released says, and in the release merge request's
+# pipeline, which builds for cutwater-goal. They take the rule and the first
+# line of their script from the component's .cutwater-release: the rule
+# creates them in default branch pipelines only for a push that changes
 # the version manifest, which every release commit's push does, so that the
 # macOS runner starts no virtual machine for any other push, and the line
 # ends them at once when such a push releases nothing. A pipeline started by
-# hand or by the API never builds or signs a release.
+# hand or by the API never builds a release.
 
 # The release builds, by .gitlab/scripts/build-release.sh, with the
 # third-party notices that xtask writes with cargo-about and the toolchain's
@@ -404,33 +407,3 @@ build-darwin:
     - rustup target add "$TARGET"
     - rustup component add rust-src
     - .gitlab/scripts/build-release.sh "$TARGET"
-
-# Signs SHA256SUMS over the release archives with the GitLab ID token of the
-# default branch's pipeline, the identity the CI/CD component verifies. It
-# runs no build code; cosign is the flow's image's. It is not the only job
-# whose ID token Sigstore accepts: cutwater-publish holds one for npm's
-# provenance, and Sigstore's certificates name the pipeline's configuration,
-# not the job, so both sign with the same identity.
-sign:
-  stage: sign
-  interruptible: false
-  retry: 0
-  cache: []
-  rules:
-    - !reference [.cutwater-release, rules]
-  needs:
-    - job: cutwater-released
-    - job: build-linux
-      artifacts: true
-    - job: build-darwin
-      artifacts: true
-  id_tokens:
-    SIGSTORE_ID_TOKEN:
-      aud: sigstore
-  script:
-    - !reference [.cutwater-release, script]
-    - .gitlab/scripts/sign.sh
-  artifacts:
-    paths:
-      - dist/
-    expire_in: 30 days

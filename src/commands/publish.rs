@@ -22,15 +22,16 @@ use crate::adapter::{
     AdapterKind, PublishCheckRequest, PublishOutcome, PublishRequest, PublishedRequest,
     ToolsRequest, UnitRef, VersionQuery, VersionWrite,
 };
-use crate::assets::{self, Asset, AssetPattern};
+use crate::assets::{self, Asset, AssetPattern, CHECKSUMS, SIGNATURE};
 use crate::changelog;
 use crate::cli::PublishArgs;
 use crate::config::{CONFIG_FILE, Config};
 use crate::forge::gitlab::{BotCommand, Connection, GitLab};
-use crate::forge::{CreateAccess, Forge, NewRelease, Release, ReleaseLink};
+use crate::forge::{CreateAccess, Forge, NewRelease, PackageFile, Release, ReleaseLink};
 use crate::manifest::{MANIFEST_FILE, Manifest};
 use crate::plan;
 use crate::release_commit::{self, Told};
+use crate::signature::Signer;
 use crate::units;
 
 /// The access level that creating tags and releases needs.
@@ -54,6 +55,7 @@ pub fn run(args: &PublishArgs) -> Result<ExitCode> {
     super::check_pipeline("publish", &repo.config.default_branch)?;
     let output = Output { json: args.json };
     let mut run = Run::new(&repo, args.dry_run)?;
+    run.sign_with = args.sign_with.clone();
     if run.released.is_empty() && run.older.is_empty() {
         output.say("No unit has a released version to publish.")?;
         return run.finish(&output);
@@ -388,7 +390,8 @@ pub struct AssetRecord {
     pub package: String,
     pub version: String,
     pub file: String,
-    pub sha256: String,
+    /// `None` for a signature that a dry run did not make.
+    pub sha256: Option<String>,
     pub url: String,
     pub state: AssetState,
 }
@@ -466,15 +469,35 @@ struct Declared {
     package: String,
 }
 
-/// A file of a unit's release, which its release links.
+/// A file of a release, which the release links.
 struct ReleaseFile {
     name: String,
-    sha256: String,
+    /// `None` for a signature that is not made yet.
+    sha256: Option<String>,
     /// Whether the generic package registry holds it already.
     present: bool,
-    /// Where this checkout has it, relative to the repository root; `None`
-    /// for a file that an earlier run uploaded and this one did not build.
-    built: Option<String>,
+    source: Source,
+}
+
+/// Where the content of a release's file comes from.
+enum Source {
+    /// The file of this checkout at the path, relative to the repository
+    /// root.
+    Built(String),
+    /// An earlier run uploaded it, and this one did not build it.
+    Held,
+    /// `publish` writes it itself; empty for a signature that is not made
+    /// yet or that the package registry holds.
+    Written(Vec<u8>),
+}
+
+/// The files that `publish` writes over all files of a release: their
+/// checksums and, where the run signs, its signature. A release has one tag
+/// and one page of files, so a fixed group has them once.
+struct Written {
+    /// The member whose generic package holds them.
+    home: usize,
+    files: Vec<ReleaseFile>,
 }
 
 /// A unit whose release commit is HEAD.
@@ -517,6 +540,9 @@ enum Severity {
 struct Run<'r> {
     repo: &'r Repository,
     dry_run: bool,
+    /// The cosign that signs the checksums of the releases, where the run
+    /// was asked to sign.
+    sign_with: Option<std::path::PathBuf>,
     head: String,
     timeout: Duration,
     released: Vec<Released>,
@@ -571,6 +597,7 @@ impl<'r> Run<'r> {
         let mut run = Run {
             repo,
             dry_run,
+            sign_with: None,
             head: head.clone(),
             timeout: Duration::from_secs(repo.config.publish.registry_timeout),
             released: Vec::new(),
@@ -960,7 +987,7 @@ impl<'r> Run<'r> {
                 let listed = config.listed(&unit.name);
                 Declared {
                     patterns: listed
-                        .and_then(|listed| listed.assets.clone())
+                        .map(|listed| listed.asset_patterns())
                         .unwrap_or_default(),
                     package: listed
                         .and_then(|listed| listed.registry_name.clone())
@@ -974,8 +1001,12 @@ impl<'r> Run<'r> {
     /// release prove its publication. For a member that has no registry
     /// they are all there is, so the release must also link every file of
     /// its asset patterns that its generic package holds, which must hold
-    /// one for each pattern; what a release lacks of that is kept for the
-    /// report.
+    /// one for each pattern, and the checksums and the signature the package
+    /// holds; what a release lacks of that is kept for the report. The
+    /// release of this pipeline's commit must have the checksums, and the
+    /// signature where the run signs. Whether an earlier one was to be
+    /// signed only its own pipeline knew, and that pipeline creates no
+    /// release before it uploaded every file.
     ///
     /// Where the configuration of the release commit cannot be read, as by
     /// a version of the tool that dropped a setting it has, its files are
@@ -993,6 +1024,9 @@ impl<'r> Run<'r> {
         }
         let mut incomplete = Vec::new();
         let mut unjudged = Vec::new();
+        // The checksums and signatures that the members' packages hold.
+        let mut written: Vec<(usize, String, String, String)> = Vec::new();
+        let mut has_files = false;
         for &member in &held.members {
             let unit = &self.released[member];
             if !unit.no_registry {
@@ -1001,14 +1035,16 @@ impl<'r> Run<'r> {
             let judged = match self.declared(held, unit)? {
                 Ok(declared) if declared.patterns.is_empty() => continue,
                 Ok(Declared { patterns, package }) => {
-                    let files: Vec<(String, String)> = forge
-                        .package_files(&package, &unit.version)?
-                        .into_iter()
-                        .map(|file| {
-                            let url = forge.package_file_url(&package, &unit.version, &file.name);
-                            (file.name, url)
-                        })
-                        .collect();
+                    has_files = true;
+                    let mut files: Vec<(String, String)> = Vec::new();
+                    for file in forge.package_files(&package, &unit.version)? {
+                        let url = forge.package_file_url(&package, &unit.version, &file.name);
+                        if assets::is_written(&file.name) {
+                            written.push((member, package.clone(), file.name, url));
+                        } else {
+                            files.push((file.name, url));
+                        }
+                    }
                     assets::lacking(&patterns, &unit.version, release, &files)
                         .map(|lacking| (lacking, package))
                 }
@@ -1046,6 +1082,58 @@ impl<'r> Run<'r> {
                 ));
             }
         }
+        // The package that this pipeline writes the two files to. That of an
+        // earlier release followed the configuration of its commit, so there
+        // each package counts.
+        let home = if has_files && held.release_commit == self.head {
+            self.home(owner)
+        } else {
+            None
+        };
+        if let Some(home) = home
+            && !self.released[home].no_registry
+        {
+            let (package, version) = (
+                &self.unit(home)?.registry_name,
+                &self.released[home].version,
+            );
+            for file in forge.package_files(package, version)? {
+                if assets::is_written(&file.name) {
+                    let url = forge.package_file_url(package, version, &file.name);
+                    written.push((home, package.clone(), file.name, url));
+                }
+            }
+        }
+        for name in [CHECKSUMS, SIGNATURE] {
+            let copies: Vec<_> = written
+                .iter()
+                .filter(|(member, _, file, _)| {
+                    file == name && home.is_none_or(|home| home == *member)
+                })
+                .collect();
+            let linked = copies.iter().any(|(_, _, _, url)| {
+                release
+                    .links
+                    .iter()
+                    .any(|link| link.name == name && link.url == *url)
+            });
+            if linked {
+                continue;
+            }
+            if let Some((member, package, _, _)) = copies.first() {
+                incomplete.push((
+                    *member,
+                    format!(
+                        "it does not link `{name}`, which the generic package `{package}` {} holds",
+                        self.released[*member].version
+                    ),
+                ));
+            } else if let Some(home) = home
+                && (name == CHECKSUMS || self.sign_with.is_some())
+            {
+                incomplete.push((home, format!("{} holds no `{name}`", self.package(home)?)));
+            }
+        }
         for warning in unjudged {
             self.warn(warning);
         }
@@ -1056,14 +1144,13 @@ impl<'r> Run<'r> {
         Ok(proven)
     }
 
-    /// How the files that this checkout has for the asset patterns of the
-    /// owner's members without a registry compare with those of a release
-    /// that is [proven](Self::proven): whether the generic package lacks
-    /// one of them, and the names of those it holds with other content. A
+    /// The files that this checkout has for the asset patterns of the
+    /// owner's members without a registry and that a release which is
+    /// [proven](Self::proven) does not have, or has with other content. A
     /// checkout without the files, as in a pipeline that builds none, shows
     /// nothing more than the release does.
-    fn rebuilt(&self, forge: &dyn Forge, owner: usize) -> Result<(bool, Vec<String>)> {
-        let (mut missing, mut differing) = (false, Vec::new());
+    fn rebuilt(&self, forge: &dyn Forge, owner: usize) -> Result<Vec<String>> {
+        let mut differing = Vec::new();
         for &member in &self.owners[owner].members {
             let released = &self.released[member];
             if !released.no_registry {
@@ -1080,18 +1167,43 @@ impl<'r> Run<'r> {
             }
             let held = forge.package_files(&unit.registry_name, &released.version)?;
             for asset in found {
-                let mut same_name = held
+                if !held
                     .iter()
-                    .filter(|file| file.name == asset.name)
-                    .peekable();
-                if same_name.peek().is_none() {
-                    missing = true;
-                } else if !same_name.any(|file| file.sha256 == asset.sha256) {
+                    .any(|file| file.name == asset.name && file.sha256 == asset.sha256)
+                {
                     differing.push(asset.path);
                 }
             }
         }
-        Ok((missing, differing))
+        Ok(differing)
+    }
+
+    /// The configuration of a member.
+    fn unit(&self, member: usize) -> Result<&'r units::Unit> {
+        let name = &self.released[member].name;
+        self.repo
+            .units
+            .get(name)
+            .with_context(|| format!("the released unit {name} is not configured"))
+    }
+
+    /// The member whose generic package holds the checksums of the owner's
+    /// release: the unit itself, or the first member with release assets in
+    /// the order the fixed group lists them, which a dependency between
+    /// them does not change. `None` for a release without files.
+    fn home(&self, owner: usize) -> Option<usize> {
+        self.owners[owner]
+            .members
+            .iter()
+            .copied()
+            .filter(|&member| self.unit(member).is_ok_and(|unit| !unit.assets.is_empty()))
+            .min_by_key(|&member| {
+                let name = &self.released[member].name;
+                self.repo
+                    .units
+                    .group_of(name)
+                    .and_then(|group| group.members.iter().position(|listed| listed == name))
+            })
     }
 
     /// Publishes, uploads and tags the releases of this pipeline's commit.
@@ -1104,17 +1216,12 @@ impl<'r> Run<'r> {
     ) -> Result<()> {
         let mut open = Vec::new();
         for &owner in own {
-            // A release that lacks a file of this checkout goes the way of a
-            // half-published one, which completes it. One that is complete
-            // stays as it is, also where the files were built again to
-            // other bytes: nothing of it is missing or replaced.
-            let complete = self.proven(forge, owner)?;
-            let (missing, differing) = if complete {
-                self.rebuilt(forge, owner)?
-            } else {
-                (true, Vec::new())
-            };
-            if !missing {
+            // A release that is complete stays as it is, also where the
+            // files were built again to other bytes or one was added: its
+            // checksums name its files, and a published file is never
+            // replaced.
+            if self.proven(forge, owner)? {
+                let differing = self.rebuilt(forge, owner)?;
                 if !differing.is_empty() {
                     self.warn(format!(
                         "the release `{}` is complete: its tag, its release and every file of \
@@ -1171,6 +1278,41 @@ impl<'r> Run<'r> {
                 Err(err) => self.fail(Severity::Violation, format!("{err:#}")),
             }
         }
+        let mut written: BTreeMap<usize, Written> = BTreeMap::new();
+        for &owner in &open {
+            // Checksums over a part of the files would say nothing.
+            if !self.owners[owner]
+                .members
+                .iter()
+                .all(|member| uploads.contains_key(member))
+            {
+                continue;
+            }
+            match self.check_written(forge, owner, &uploads) {
+                Ok(Some(files)) => {
+                    written.insert(owner, files);
+                }
+                Ok(None) => {}
+                Err(err) => self.fail(Severity::Violation, format!("{err:#}")),
+            }
+        }
+        if let Some(cosign) = self.sign_with.clone().filter(|_| !written.is_empty()) {
+            let unsigned = written
+                .values()
+                .flat_map(|written| &written.files)
+                .any(|file| file.sha256.is_none());
+            if let Err(err) = Signer::program(&cosign) {
+                self.fail(Severity::Trouble, format!("{err:#}"));
+            }
+            // A dry run signs nothing, so a machine without a token can
+            // rehearse the release.
+            if unsigned
+                && !self.dry_run
+                && let Err(err) = Signer::check_token()
+            {
+                self.fail(Severity::Trouble, format!("{err:#}"));
+            }
+        }
         // A release links each file under its name, which tools such as mise
         // take as the downloaded file's name, so a name serves one file.
         for &owner in &open {
@@ -1196,7 +1338,11 @@ impl<'r> Run<'r> {
                     let Some(unit) = self.repo.units.get(&released.name) else {
                         continue;
                     };
-                    for asset in uploads.get(&member).into_iter().flatten() {
+                    let own = written
+                        .get(&owner)
+                        .filter(|written| written.home == member)
+                        .map(|written| &written.files);
+                    for asset in uploads.get(&member).into_iter().chain(own).flatten() {
                         let url = forge.package_file_url(
                             &unit.registry_name,
                             &released.version,
@@ -1278,6 +1424,13 @@ impl<'r> Run<'r> {
         }
         let packing = self.record.errors.len() == earlier_errors;
         self.check_publishing(&members, &states, packing)?;
+        // The last step before anything is published, so that a signature
+        // that cannot be made leaves nothing out.
+        if self.record.errors.len() == earlier_errors
+            && let Err(err) = self.sign(forge, output, &mut written)
+        {
+            self.fail(Severity::Trouble, format!("{err:#}"));
+        }
         if self.record.errors.len() > earlier_errors {
             // A registry that does not answer may answer the next run, and
             // a release build fails again until it is mended; the other
@@ -1610,7 +1763,14 @@ impl<'r> Run<'r> {
                 })
                 .collect();
             if missing.is_empty() {
-                if let Err(err) = self.tag(forge, output, owner, &notes[&owner], &uploads) {
+                if let Err(err) = self.tag(
+                    forge,
+                    output,
+                    owner,
+                    &notes[&owner],
+                    &uploads,
+                    written.get(&owner),
+                ) {
                     self.fail(Severity::Trouble, format!("{err:#}"));
                 }
                 continue;
@@ -1846,7 +2006,21 @@ impl<'r> Run<'r> {
         owner: usize,
         notes: &str,
         uploads: &BTreeMap<usize, Vec<ReleaseFile>>,
+        written: Option<&Written>,
     ) -> Result<()> {
+        // The checksums go up after every file they name, and the signature
+        // after them, so that a package that holds one holds what it
+        // stands for.
+        let files: Vec<(usize, &ReleaseFile)> = self.owners[owner]
+            .members
+            .iter()
+            .flat_map(|&member| uploads[&member].iter().map(move |file| (member, file)))
+            .chain(
+                written
+                    .into_iter()
+                    .flat_map(|written| written.files.iter().map(move |file| (written.home, file))),
+            )
+            .collect();
         let linked = |name: &str| {
             self.owners[owner]
                 .release
@@ -1854,28 +2028,26 @@ impl<'r> Run<'r> {
                 .is_some_and(|release| release.links.iter().any(|held| held.name == name))
         };
         // What an existing release lacks: the files to upload or to link.
-        let lacks: Vec<String> = self.owners[owner]
-            .members
+        let lacks: Vec<String> = files
             .iter()
-            .flat_map(|member| &uploads[member])
-            .filter(|asset| !asset.present || !linked(&asset.name))
-            .map(|asset| asset.name.clone())
+            .filter(|(_, asset)| !asset.present || !linked(&asset.name))
+            .map(|(_, asset)| asset.name.clone())
             .collect();
         let mut leftovers = Vec::new();
-        // What an earlier run left behind belongs to the release, or later
-        // pipelines would miss it, but nothing built now accounts for it.
+        // What an earlier run left behind belongs to the release, but
+        // nothing built now accounts for it.
         for &member in &self.owners[owner].members {
             let left: Vec<String> = uploads[&member]
                 .iter()
-                .filter(|asset| asset.built.is_none() && !linked(&asset.name))
+                .filter(|asset| matches!(asset.source, Source::Held) && !linked(&asset.name))
                 .map(|asset| asset.name.clone())
                 .collect();
             if !left.is_empty() {
                 let unit = &self.released[member];
                 leftovers.push(format!(
                     "the release `{}` {} {}, which an earlier run uploaded for `{}` {} and this \
-                     one did not build: a file built now that covers the others, such as a list \
-                     of checksums, does not name it",
+                     one did not build: {CHECKSUMS} names it with the checksum that the package \
+                     registry gives",
                     self.owners[owner].tag,
                     if self.dry_run { "would link" } else { "links" },
                     quoted(&left),
@@ -1888,52 +2060,51 @@ impl<'r> Run<'r> {
             self.warn(leftover);
         }
         let mut links = Vec::new();
-        for &member in &self.owners[owner].members.clone() {
-            let unit = self
-                .repo
-                .units
-                .get(&self.released[member].name)
-                .with_context(|| {
-                    format!(
-                        "the released unit {} is not configured",
-                        self.released[member].name
-                    )
-                })?;
-            let package = unit.registry_name.clone();
+        for (member, asset) in files {
+            let unit = self.unit(member)?;
+            let package = &unit.registry_name;
             let version = self.released[member].version.clone();
-            for asset in &uploads[&member] {
-                let url = forge.package_file_url(&package, &version, &asset.name);
-                let state = match &asset.built {
-                    Some(path) if !asset.present && !self.dry_run => {
+            let url = forge.package_file_url(package, &version, &asset.name);
+            let state = if asset.present {
+                AssetState::Present
+            } else if self.dry_run {
+                AssetState::WouldUpload
+            } else {
+                let (what, content) = match &asset.source {
+                    Source::Built(path) => {
                         let content = std::fs::read(self.repo.git.root().join(path))
                             .with_context(|| format!("cannot read the release asset {path}"))?;
-                        if assets::sha256(&content) != asset.sha256 {
+                        if Some(assets::sha256(&content)) != asset.sha256 {
                             anyhow::bail!("the release asset {path} changed while `publish` ran");
                         }
-                        forge.upload_package_file(&package, &version, &asset.name, &content)?;
-                        output.say(&format!(
-                            "Uploaded {path} to the generic package `{package}` {version}."
-                        ))?;
-                        AssetState::Uploaded
+                        (path, std::borrow::Cow::from(content))
                     }
-                    Some(_) if !asset.present => AssetState::WouldUpload,
-                    _ => AssetState::Present,
+                    Source::Written(content) => (&asset.name, content.into()),
+                    Source::Held => anyhow::bail!(
+                        "`{}`, which this run did not build, is not in the package registry",
+                        asset.name
+                    ),
                 };
-                links.push(ReleaseLink {
-                    name: asset.name.clone(),
-                    url: url.clone(),
-                    path: format!("/{}", asset.name),
-                });
-                self.record.assets.push(AssetRecord {
-                    unit: unit.name.clone(),
-                    package: package.clone(),
-                    version: version.clone(),
-                    file: asset.name.clone(),
-                    sha256: asset.sha256.clone(),
-                    url,
-                    state,
-                });
-            }
+                forge.upload_package_file(package, &version, &asset.name, &content)?;
+                output.say(&format!(
+                    "Uploaded {what} to the generic package `{package}` {version}."
+                ))?;
+                AssetState::Uploaded
+            };
+            links.push(ReleaseLink {
+                name: asset.name.clone(),
+                url: url.clone(),
+                path: format!("/{}", asset.name),
+            });
+            self.record.assets.push(AssetRecord {
+                unit: unit.name.clone(),
+                package: package.clone(),
+                version,
+                file: asset.name.clone(),
+                sha256: asset.sha256.clone(),
+                url,
+                state,
+            });
         }
         let owner_ref = &self.owners[owner];
         let tag = owner_ref.tag.clone();
@@ -2315,10 +2486,10 @@ impl<'r> Run<'r> {
     }
 
     /// The files of the unit's release: those this checkout has for its
-    /// asset patterns, and, for a unit without a registry, those of the
-    /// patterns that an earlier run uploaded and this one did not build,
-    /// which a later pipeline would miss in the release. Fails for a file
-    /// that the generic package registry holds with another checksum.
+    /// asset patterns, and those of the patterns that an earlier run uploaded
+    /// and this one did not build, which would otherwise lie in the package
+    /// without a line in the checksums. Fails for a file that the generic
+    /// package registry holds with another checksum.
     fn check_assets(&self, forge: &dyn Forge, member: usize) -> Result<Vec<ReleaseFile>> {
         let released = &self.released[member];
         let unit =
@@ -2332,66 +2503,293 @@ impl<'r> Run<'r> {
         let existing = forge.package_files(&unit.registry_name, &released.version)?;
         let mut checked = Vec::new();
         for Asset { path, name, sha256 } in found {
-            let same_name: Vec<_> = existing.iter().filter(|file| file.name == name).collect();
-            if let Some(other) = same_name.iter().find(|file| file.sha256 != sha256) {
-                let package = format!(
-                    "the generic package `{}` {}",
-                    unit.registry_name, released.version
-                );
-                let owner = &self.owners[released.owner];
-                let way_out = if owner.release.is_none() {
-                    // Files that no release links are nobody's yet.
-                    format!(
-                        "The release `{}` does not exist yet: to release the files built now, \
-                         delete {package} by hand, in the project's package registry on GitLab, \
-                         and run the job again, which uploads them",
-                        owner.tag
-                    )
-                } else {
-                    let lacks = self
-                        .incomplete
-                        .get(&member)
-                        .map(|lacks| format!(" ({})", lacks.join("; ")))
-                        .unwrap_or_default();
-                    format!(
-                        "The release `{}` is out, so leave its files as they are. To complete \
-                         it{lacks}, run the job again with the files it was built from, or link \
-                         on GitLab, under its name, a file that the package holds and the release \
-                         lacks; delete from the package only a file that is none of the release's",
-                        owner.tag
-                    )
-                };
-                anyhow::bail!(
-                    "{package} holds `{name}` with the checksum {}, but {path} has {sha256}; a \
-                     published file is never replaced. {way_out}",
-                    other.sha256
-                );
-            }
+            let present = self.held(forge, member, &existing, &name, &sha256, &path)?;
             checked.push(ReleaseFile {
-                present: !same_name.is_empty(),
+                present,
                 name,
-                sha256,
-                built: Some(path),
+                sha256: Some(sha256),
+                source: Source::Built(path),
             });
         }
-        if released.no_registry {
-            for written in &unit.assets {
-                let pattern = AssetPattern::new(written, &released.version).map_err(|problem| {
-                    anyhow::anyhow!("the asset pattern `{written}`: {problem}")
-                })?;
-                for file in existing.iter().filter(|file| pattern.names(&file.name)) {
-                    if !checked.iter().any(|known| known.name == file.name) {
-                        checked.push(ReleaseFile {
-                            name: file.name.clone(),
-                            sha256: file.sha256.clone(),
-                            present: true,
-                            built: None,
-                        });
-                    }
+        for written in &unit.assets {
+            let pattern = AssetPattern::new(written, &released.version)
+                .map_err(|problem| anyhow::anyhow!("the asset pattern `{written}`: {problem}"))?;
+            for file in existing
+                .iter()
+                .filter(|file| pattern.names(&file.name) && !assets::is_written(&file.name))
+            {
+                match checked.iter().find(|known| known.name == file.name) {
+                    None => checked.push(ReleaseFile {
+                        name: file.name.clone(),
+                        sha256: Some(file.sha256.clone()),
+                        present: true,
+                        source: Source::Held,
+                    }),
+                    // Uploaded twice, and GitLab gives out only one of them.
+                    Some(known) if known.sha256.as_ref() != Some(&file.sha256) => anyhow::bail!(
+                        "{} holds two files `{}` with different checksums, and this run built \
+                         neither, so it cannot tell which one is the release's; delete the other \
+                         one there, or both and run the job again with the file built",
+                        self.package(member)?,
+                        file.name
+                    ),
+                    Some(_) => {}
                 }
             }
         }
         Ok(checked)
+    }
+
+    /// Whether the generic package of `member`, which holds the files
+    /// `existing`, holds the file `name` with the checksum `sha256`. Fails
+    /// where it holds another under that name than `what` has.
+    fn held(
+        &self,
+        forge: &dyn Forge,
+        member: usize,
+        existing: &[PackageFile],
+        name: &str,
+        sha256: &str,
+        what: &str,
+    ) -> Result<bool> {
+        let mut same_name = existing.iter().filter(|file| file.name == name).peekable();
+        let present = same_name.peek().is_some();
+        let Some(other) = same_name.find(|file| file.sha256 != sha256) else {
+            return Ok(present);
+        };
+        anyhow::bail!(
+            "{} holds `{name}` with the checksum {}, but {what} has {sha256}; a published file is \
+             never replaced. {}",
+            self.package(member)?,
+            other.sha256,
+            self.way_out(forge, member)?
+        )
+    }
+
+    /// The generic package of `member`, for a message.
+    fn package(&self, member: usize) -> Result<String> {
+        Ok(format!(
+            "the generic package `{}` {}",
+            self.unit(member)?.registry_name,
+            self.released[member].version
+        ))
+    }
+
+    /// What to do where the generic package of `member` holds a file that
+    /// is not the one of this run.
+    fn way_out(&self, forge: &dyn Forge, member: usize) -> Result<String> {
+        let index = self.released[member].owner;
+        let owner = &self.owners[index];
+        if owner.release.is_none() {
+            // Files that no release links are nobody's yet.
+            return Ok(format!(
+                "The release `{}` does not exist yet: to release the files built now, delete {} \
+                 by hand, in the project's package registry on GitLab, and run the job again, \
+                 which uploads them",
+                owner.tag,
+                self.package(member)?
+            ));
+        }
+        let lacks: Vec<&str> = owner
+            .members
+            .iter()
+            .filter_map(|member| self.incomplete.get(member))
+            .flatten()
+            .map(String::as_str)
+            .collect();
+        let lacks = if lacks.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", lacks.join("; "))
+        };
+        // The published checksums say which files are the release's, so no
+        // way out adds one that they do not name.
+        let home = self.home(index).unwrap_or(member);
+        let listed = forge
+            .package_files(
+                &self.unit(home)?.registry_name,
+                &self.released[home].version,
+            )?
+            .iter()
+            .any(|file| file.name == CHECKSUMS);
+        Ok(if listed {
+            format!(
+                "The release `{}` is out, so leave its files as they are: those that \
+                 `{CHECKSUMS}` in {} names. To complete it{lacks}, delete any other file that an \
+                 asset pattern names from the package that holds it, as it is none of the \
+                 release's, and run the job again with the files the release was built from. \
+                 Where those cannot be built again, link on GitLab, each under its name, the \
+                 files that `{CHECKSUMS}` names, `{CHECKSUMS}` itself and its signature, if the \
+                 package holds one",
+                owner.tag,
+                self.package(home)?
+            )
+        } else {
+            format!(
+                "The release `{}` is out, so leave its files as they are. To complete it{lacks}, \
+                 run the job again with the files it was built from, over which `publish` writes \
+                 `{CHECKSUMS}`; where those cannot be built again, release a new version",
+                owner.tag
+            )
+        })
+    }
+
+    /// The checksums over every file of the owner's release and, where the
+    /// run signs, their signature, which [`Run::sign`] makes; `None` for a
+    /// release without files. Fails where the package registry holds
+    /// checksums of other files, a signature that this run cannot verify,
+    /// or a file to sign for that this run did not build.
+    fn check_written(
+        &self,
+        forge: &dyn Forge,
+        owner: usize,
+        uploads: &BTreeMap<usize, Vec<ReleaseFile>>,
+    ) -> Result<Option<Written>> {
+        let Some(home) = self.home(owner) else {
+            return Ok(None);
+        };
+        let tag = &self.owners[owner].tag;
+        let files: Vec<&ReleaseFile> = self.owners[owner]
+            .members
+            .iter()
+            .flat_map(|member| &uploads[member])
+            .collect();
+        let content = assets::checksums(files.iter().filter_map(|file| {
+            let sha256 = file.sha256.as_deref()?;
+            Some((file.name.as_str(), sha256))
+        }));
+        let existing = forge.package_files(
+            &self.unit(home)?.registry_name,
+            &self.released[home].version,
+        )?;
+        let sha256 = assets::sha256(&content);
+        let what = format!("the list of the files of `{tag}`");
+        let mut written = vec![ReleaseFile {
+            present: self.held(forge, home, &existing, CHECKSUMS, &sha256, &what)?,
+            name: CHECKSUMS.to_string(),
+            sha256: Some(sha256),
+            source: Source::Written(content),
+        }];
+        let signature = existing.iter().find(|file| file.name == SIGNATURE);
+        match (signature, &self.sign_with) {
+            (None, None) => {}
+            (Some(_), None) => anyhow::bail!(
+                "{} holds `{SIGNATURE}`, which an earlier run made and this one cannot verify \
+                 without cosign; run the job of the release commit's pipeline again, or give \
+                 `publish` the option `--sign-with`",
+                self.package(home)?
+            ),
+            // A signature made again has other bytes, so the first stays.
+            (Some(held), Some(_)) => written.push(ReleaseFile {
+                name: SIGNATURE.to_string(),
+                sha256: Some(held.sha256.clone()),
+                present: true,
+                source: Source::Written(Vec::new()),
+            }),
+            (None, Some(_)) => {
+                let left: Vec<&str> = files
+                    .iter()
+                    .filter(|file| matches!(file.source, Source::Held))
+                    .map(|file| file.name.as_str())
+                    .collect();
+                // A signature says that this pipeline made the files.
+                // Whoever may upload packages can put a file there.
+                if !left.is_empty() {
+                    anyhow::bail!(
+                        "the release `{tag}` is to be signed, but this run did not build {}, \
+                         which the package registry holds for it, so it cannot vouch for it; run \
+                         the job again with every file built, or delete from the package a file \
+                         that is none of the release's",
+                        quoted(&left)
+                    );
+                }
+                written.push(ReleaseFile {
+                    name: SIGNATURE.to_string(),
+                    sha256: None,
+                    present: false,
+                    source: Source::Written(Vec::new()),
+                });
+            }
+        }
+        Ok(Some(Written {
+            home,
+            files: written,
+        }))
+    }
+
+    /// Makes the signatures that the releases still need, and verifies those
+    /// that the package registry holds from an interrupted run.
+    fn sign(
+        &mut self,
+        forge: &dyn Forge,
+        output: &Output,
+        written: &mut BTreeMap<usize, Written>,
+    ) -> Result<()> {
+        let Some(cosign) = self.sign_with.clone().filter(|_| !written.is_empty()) else {
+            return Ok(());
+        };
+        if self.dry_run {
+            for (&owner, written) in written.iter() {
+                if written.files.iter().any(|file| file.sha256.is_none()) {
+                    output.say(&format!(
+                        "Would sign {CHECKSUMS} of `{}` with the job's ID token.",
+                        self.owners[owner].tag
+                    ))?;
+                }
+            }
+            return Ok(());
+        }
+        let signer = Signer::new(&cosign, &self.repo.config.default_branch)?;
+        for (&owner, Written { home, files }) in written.iter_mut() {
+            let tag = &self.owners[owner].tag;
+            let [checksums, signature] = files.as_mut_slice() else {
+                continue;
+            };
+            let Source::Written(content) = &checksums.source else {
+                continue;
+            };
+            let dir = tempfile::Builder::new()
+                .prefix("cutwater-sign-")
+                .tempdir()
+                .context("cannot create a directory to sign in")?;
+            if signature.present {
+                let bundle = forge.package_file(
+                    &self.unit(*home)?.registry_name,
+                    &self.released[*home].version,
+                    SIGNATURE,
+                )?;
+                // cosign exits alike for a signature of something else and
+                // for a failure of its own, and only its message tells them
+                // apart, so the first advice is to ask it again.
+                if let Err(problem) = signer.verify(dir.path(), content, &bundle) {
+                    anyhow::bail!(
+                        "cosign did not confirm `{SIGNATURE}`, which an earlier run left for the \
+                         release `{tag}`: {problem:#}. Run the job again first, and delete \
+                         nothing: cosign fails so also when it cannot reach Sigstore or runs out \
+                         of time. If it fails again, its message is about the signature, and no \
+                         release on GitLab links the signature yet, delete `{SIGNATURE}` alone \
+                         from {}, in the project's package registry, and run the job again, which \
+                         signs {CHECKSUMS} anew",
+                        self.package(*home)?
+                    );
+                }
+                output.say(&format!(
+                    "{CHECKSUMS} of `{tag}` is signed already, by {}.",
+                    signer.identity
+                ))?;
+                continue;
+            }
+            let bundle = signer
+                .sign(dir.path(), content)
+                .with_context(|| format!("cannot sign {CHECKSUMS} of the release `{tag}`"))?;
+            signature.sha256 = Some(assets::sha256(&bundle));
+            signature.source = Source::Written(bundle);
+            output.say(&format!(
+                "Signed {CHECKSUMS} of `{tag}` as {}.",
+                signer.identity
+            ))?;
+        }
+        Ok(())
     }
 
     /// Prints the record and returns the exit status.

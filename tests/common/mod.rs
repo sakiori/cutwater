@@ -319,7 +319,7 @@ fn is_registry_credential(name: &str) -> bool {
 /// version they publish, unless the package is set to fail, to accept
 /// versions without listing them yet, or to fail after accepting them. Every other command goes to the real tool. Each
 /// query and publication is logged, and so is every Cargo registry token,
-/// every ID token for crates.io, npm and Sigstore and every npm token in
+/// every ID token for crates.io, npm, Sigstore and cosign and every npm token in
 /// [`NPM_TOKEN`] that each stand-in receives, and every user configuration that npm is given
 /// with `--userconfig`, as it reads when npm runs.
 pub struct Registry {
@@ -346,7 +346,7 @@ impl Registry {
         let tokens = dir.path().join("tokens").display().to_string();
         let sightings = |tool: &str| {
             format!(
-                "env | sed -n -e 's/^\\(CARGO_REGISTR[A-Z0-9_]*TOKEN\\)=.*/\\1/p' -e 's/^\\(CRATES_IO_ID_TOKEN\\)=.*/\\1/p' -e 's/^\\({NPM_TOKEN}\\)=.*/\\1/p' -e 's/^\\(NPM_ID_TOKEN\\)=.*/\\1/p' -e 's/^\\(SIGSTORE_ID_TOKEN\\)=.*/\\1/p' | \\\n  while read -r name; do echo \"{tool} $1 $name\" >> '{tokens}'; done\n"
+                "env | sed -n -e 's/^\\(CARGO_REGISTR[A-Z0-9_]*TOKEN\\)=.*/\\1/p' -e 's/^\\(CRATES_IO_ID_TOKEN\\)=.*/\\1/p' -e 's/^\\({NPM_TOKEN}\\)=.*/\\1/p' -e 's/^\\(NPM_ID_TOKEN\\)=.*/\\1/p' -e 's/^\\(SIGSTORE_ID_TOKEN\\)=.*/\\1/p' -e 's/^\\(COSIGN_ID_TOKEN\\)=.*/\\1/p' | \\\n  while read -r name; do echo \"{tool} $1 $name\" >> '{tokens}'; done\n"
             )
         };
         let real = |tool: &str| which::which(tool).unwrap().display().to_string();
@@ -576,6 +576,59 @@ exec '{cargo}' "$@"
     /// then the file's lines as they read when npm ran.
     pub fn userconfigs(&self) -> String {
         std::fs::read_to_string(self.dir.path().join("userconfigs")).unwrap_or_default()
+    }
+
+    /// A stand-in for cosign, whose signatures and verifications are among
+    /// the queries. It signs with the token cosign reads, each time to other
+    /// bytes, names the credentials of the tests it received among the token
+    /// sightings, and verifies a bundle as its own over the same file.
+    pub fn cosign(&self) -> std::path::PathBuf {
+        let dir = self.dir.path().display();
+        let script = format!(
+            r#"#!/bin/sh
+for name in COSIGN_ID_TOKEN NPM_ID_TOKEN CRATES_IO_ID_TOKEN CARGO_REGISTRY_TOKEN; do
+  if printenv "$name" > /dev/null; then echo "cosign $1 $name" >> '{dir}/tokens'; fi
+done
+if [ "${{SIGSTORE_ID_TOKEN+set}}" ]; then echo "cosign $1 SIGSTORE_ID_TOKEN $SIGSTORE_ID_TOKEN" >> '{dir}/tokens'; fi
+command=$1
+echo "cosign $command" >> '{dir}/queries'
+if [ -f '{dir}/cosign.fail' ]; then cat '{dir}/cosign.fail' >&2; exit 1; fi
+shift
+while [ $# -gt 1 ]; do
+  case "$1" in
+    --bundle) bundle=$2; shift ;;
+    --certificate-identity) identity=$2; shift ;;
+    --certificate-oidc-issuer) issuer=$2; shift ;;
+  esac
+  shift
+done
+signed="signed $(cksum < "$1")"
+if [ "$command" = sign-blob ]; then
+  [ -n "$SIGSTORE_ID_TOKEN" ] || {{ echo 'no identity token' >&2; exit 1; }}
+  echo x >> '{dir}/signatures'
+  echo "$signed" > "$bundle"
+  echo "signature $(wc -l < '{dir}/signatures' | tr -d ' ')" >> "$bundle"
+  exit 0
+fi
+echo "$issuer $identity" >> '{dir}/identities'
+[ "$(head -n 1 "$bundle")" = "$signed" ] || {{ echo 'invalid signature' >&2; exit 1; }}
+"#
+        );
+        let path = self.dir.path().join("cosign");
+        std::fs::write(&path, script).unwrap();
+        std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        path
+    }
+
+    /// Makes cosign fail with `message`.
+    pub fn fail_cosign(&self, message: &str) {
+        std::fs::write(self.dir.path().join("cosign.fail"), format!("{message}\n")).unwrap();
+    }
+
+    /// The issuers and identities cosign was to verify signatures of.
+    pub fn identities(&self) -> String {
+        std::fs::read_to_string(self.dir.path().join("identities")).unwrap_or_default()
     }
 
     /// The queries and publications the stand-ins answered, one per line.

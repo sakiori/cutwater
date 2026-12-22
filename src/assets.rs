@@ -22,6 +22,43 @@ pub struct Asset {
     pub sha256: String,
 }
 
+/// The file that `publish` writes over the files of a release, one line for
+/// each as `sha256sum --check` reads it.
+pub const CHECKSUMS: &str = "SHA256SUMS";
+
+/// The Sigstore bundle that signs [`CHECKSUMS`], where a project asks for
+/// one.
+pub const SIGNATURE: &str = "SHA256SUMS.sigstore.json";
+
+/// Whether `publish` writes the file `name` of a release itself.
+pub fn is_written(name: &str) -> bool {
+    name == CHECKSUMS || name == SIGNATURE
+}
+
+/// The file that `publish` writes itself and that the asset pattern
+/// `written` asks for by its name; `None` for a pattern that only happens to
+/// match it, as `dist/*` does, which takes the project's other files.
+pub fn names_a_written_file(written: &str) -> Option<&'static str> {
+    if !written.contains(CHECKSUMS) {
+        return None;
+    }
+    let pattern = AssetPattern::new(written, "0.0.0").ok()?;
+    [CHECKSUMS, SIGNATURE]
+        .into_iter()
+        .find(|name| pattern.names(name))
+}
+
+/// The content of [`CHECKSUMS`] over `files`, each with its name and its
+/// SHA-256 checksum: the same bytes for the same files.
+pub fn checksums<'a>(files: impl IntoIterator<Item = (&'a str, &'a str)>) -> Vec<u8> {
+    let sorted: std::collections::BTreeMap<&str, &str> = files.into_iter().collect();
+    sorted
+        .into_iter()
+        .map(|(name, sha256)| format!("{sha256}  {name}\n"))
+        .collect::<String>()
+        .into_bytes()
+}
+
 /// The placeholder of an asset pattern for the version the unit releases.
 const VERSION: &str = "{version}";
 
@@ -228,6 +265,15 @@ pub fn resolve(root: &Path, unit: &Unit, version: &str) -> Result<Vec<Asset>> {
                 let name = entry.file_name().to_string_lossy().into_owned();
                 if !matcher.matches(&relative, &name) {
                     continue;
+                }
+                if is_written(&name) {
+                    bail!(
+                        "the asset pattern `{written}` of unit `{}` matches {relative}, but \
+                         `publish` writes {CHECKSUMS} over the release's files, and its \
+                         signature, itself; delete the file before `publish`, or narrow the \
+                         pattern",
+                        unit.name
+                    );
                 }
                 matched = true;
                 if assets.iter().any(|asset| asset.path == relative) {

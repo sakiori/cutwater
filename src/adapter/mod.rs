@@ -618,7 +618,7 @@ const ID_TOKEN_MARGIN: u64 = 60;
 /// a job's ID tokens the job's timeout as their lifetime, and 5 minutes when
 /// the job sets none, and never renews them. `None` for a token that is
 /// absent, still valid, or not a JSON Web Token with an expiry.
-fn id_token_expiry(name: &str) -> Option<String> {
+pub fn id_token_expiry(name: &str) -> Option<String> {
     let token = std::env::var(name).ok()?;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -697,6 +697,10 @@ pub const NPM_ID_TOKEN: &str = "NPM_ID_TOKEN";
 /// The job's ID token that npm signs a publication's provenance with.
 pub const SIGSTORE_ID_TOKEN: &str = "SIGSTORE_ID_TOKEN";
 
+/// The job's ID token that cosign signs a release's checksums with. It is
+/// not [`SIGSTORE_ID_TOKEN`], which npm receives.
+pub const COSIGN_ID_TOKEN: &str = "COSIGN_ID_TOKEN";
+
 /// The variables that `npm.token-variable` names in the configurations read
 /// so far.
 static NPM_TOKEN_VARIABLES: std::sync::RwLock<Vec<String>> = std::sync::RwLock::new(Vec::new());
@@ -715,13 +719,18 @@ pub fn keep_npm_token_to_npm(variable: &str) {
     }
 }
 
-/// The variables of the job's credentials for the registries that one
-/// process alone may receive: the ID tokens, each worth a registry token or
-/// a signature to whatever reads it, and the variables of the npm token.
+/// The variables of the job's credentials that one process alone may
+/// receive: the ID tokens, each worth a registry token or a signature to
+/// whatever reads it, and the variables of the npm token.
 fn job_credentials() -> Vec<String> {
-    let mut names: Vec<String> = [CRATES_IO_ID_TOKEN, NPM_ID_TOKEN, SIGSTORE_ID_TOKEN]
-        .map(str::to_string)
-        .into();
+    let mut names: Vec<String> = [
+        CRATES_IO_ID_TOKEN,
+        NPM_ID_TOKEN,
+        SIGSTORE_ID_TOKEN,
+        COSIGN_ID_TOKEN,
+    ]
+    .map(str::to_string)
+    .into();
     names.extend(
         NPM_TOKEN_VARIABLES
             .read()
@@ -732,11 +741,11 @@ fn job_credentials() -> Vec<String> {
     names
 }
 
-/// Keeps the job's credentials for the registries from `command`: git, a
-/// package manager that packs, with the lifecycle scripts it runs, a build
-/// and a repository check never receive them. Only this process exchanges
-/// the ID token for crates.io, and only [`run_tool_with`] hands on the
-/// others, to the one process that uses each.
+/// Keeps the job's credentials from `command`: git, a package manager that
+/// packs, with the lifecycle scripts it runs, a build and a repository check
+/// never receive them. Only this process exchanges the ID token for
+/// crates.io, only [`crate::signature`] hands cosign its own, and only
+/// [`run_tool_with`] hands on the others, to the one process that uses each.
 pub fn without_job_credentials(command: &mut std::process::Command) -> &mut std::process::Command {
     for name in job_credentials() {
         command.env_remove(name);
@@ -857,7 +866,7 @@ fn json_string(value: &str) -> String {
 
 /// What a failed tool said: its standard error, or its standard output when
 /// it wrote nothing there.
-fn tool_message(output: &std::process::Output) -> String {
+pub fn tool_message(output: &std::process::Output) -> String {
     let stderr = String::from_utf8_lossy(&output.stderr);
     if stderr.trim().is_empty() {
         String::from_utf8_lossy(&output.stdout).trim().to_string()

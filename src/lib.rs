@@ -18,4 +18,5 @@ pub mod output;
 pub mod plan;
 pub mod prerelease;
 pub mod release_commit;
+pub mod signature;
 pub mod units;

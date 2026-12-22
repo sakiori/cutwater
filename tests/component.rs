@@ -426,7 +426,7 @@ fn publish_record_is_kept_when_publish_fails() {
     );
     let home = job.path("tmp");
     let output = job.run(
-        "cutwater_publish",
+        "cutwater_publish false https://cosign.example",
         &[("CUTWATER_HOME", home.to_str().unwrap())],
     );
     assert_eq!(output.status.code(), Some(1));
@@ -434,6 +434,83 @@ fn publish_record_is_kept_when_publish_fails() {
         std::fs::read_to_string(job.path("project/cutwater-publish.json")).unwrap(),
         "{\"units\":[]}\n"
     );
+}
+
+/// The publishing step of a job in which `cutwater released` prints
+/// `released` and `cutwater publish` exits with `code`, with
+/// `sign-checksums` as `sign`; the arguments of `publish`, and what the step
+/// downloaded.
+fn publishing(sign: &str, released: &str, code: i32) -> (Job, Output, String) {
+    let job = Job::new();
+    job.fake(
+        "cutwater",
+        &format!(
+            "case $1 in\n  released) printf '{released}' ;;\n  publish) echo \"$*\" >> ../log\n    \
+             for last; do :; done\n    [ \"$last\" = --json ] || [ -f \"$last\" ] || exit 9\n    \
+             echo '{{}}'; exit {code} ;;\nesac\n"
+        ),
+    );
+    let line = jobs()["cutwater-publish"]["script"][1]
+        .as_str()
+        .unwrap()
+        .replace("$[[ inputs.sign-checksums ]]", sign)
+        .replace("$[[ inputs.cosign-url ]]", "https://cosign.example");
+    assert!(!line.contains("$[["), "{line}");
+    let (home, log) = (job.path("tmp"), job.path("log"));
+    let output = job.run(
+        &format!("{STAND_INS}{line}"),
+        &[
+            ("CUTWATER_HOME", home.to_str().unwrap()),
+            ("CUTWATER_TEST_LOG", log.to_str().unwrap()),
+        ],
+    );
+    let log = std::fs::read_to_string(log).unwrap_or_default();
+    (job, output, log)
+}
+
+/// With `sign-checksums` the job hands `cutwater publish` the pinned
+/// cosign, which it downloads for a commit that releases something and
+/// deletes afterwards; without it, or for any other commit, it downloads
+/// nothing.
+#[test]
+fn publish_signs_with_the_pinned_cosign_when_asked() {
+    let (job, output, log) = publishing("true", "cli 1.0.0 npm\\n", 0);
+    assert_success(&output);
+    let home = job.path("tmp").display().to_string();
+    assert_eq!(
+        log,
+        format!(
+            "cosign https://cosign.example {} {home}\npublish --json --sign-with {home}/cosign\n",
+            host_target()
+        )
+    );
+    assert!(!job.path("tmp/cosign").exists());
+    let (_job, output, _) = publishing("true", "cli 1.0.0 npm\\n", 2);
+    assert_eq!(output.status.code(), Some(2));
+
+    for (sign, released) in [("false", "cli 1.0.0 npm\\n"), ("true", "")] {
+        let (_job, output, log) = publishing(sign, released, 0);
+        assert_success(&output);
+        assert_eq!(log, "publish --json\n", "{sign} {released}");
+    }
+}
+
+/// A cosign that cannot be had stops the job before `cutwater publish`.
+#[test]
+fn publish_does_not_run_without_the_cosign_it_was_asked_for() {
+    let job = Job::new();
+    job.fake(
+        "cutwater",
+        "case $1 in released) echo cli ;; *) echo ran > ../ran ;; esac\n",
+    );
+    let server = Server::new();
+    let home = job.path("tmp");
+    let output = job.run(
+        &format!("cutwater_publish true '{}'", server.url()),
+        &[("CUTWATER_HOME", home.to_str().unwrap())],
+    );
+    assert_failure(&output, "cannot download");
+    assert!(!job.path("ran").exists());
 }
 
 /// GitLab gives a job's ID tokens the job's timeout as their lifetime, so
@@ -453,7 +530,8 @@ fn publish_job_has_a_timeout_and_the_id_tokens_of_its_authentication() {
         serde_json::json!([
             ".cutwater-tool",
             ".cutwater-npm-$[[ inputs.npm-auth ]]",
-            ".cutwater-crates-io-$[[ inputs.crates-io-auth ]]"
+            ".cutwater-crates-io-$[[ inputs.crates-io-auth ]]",
+            ".cutwater-sign-checksums-$[[ inputs.sign-checksums ]]"
         ])
     );
     assert_eq!(
@@ -467,9 +545,20 @@ fn publish_job_has_a_timeout_and_the_id_tokens_of_its_authentication() {
         jobs[".cutwater-crates-io-trusted-publishing"]["id_tokens"],
         serde_json::json!({ "CRATES_IO_ID_TOKEN": { "aud": "crates.io" } })
     );
+    // cosign's token is not npm's, which npm would read.
+    assert_eq!(
+        jobs[".cutwater-sign-checksums-true"]["id_tokens"],
+        serde_json::json!({ "COSIGN_ID_TOKEN": { "aud": "sigstore" } })
+    );
+    let sign = &inputs["sign-checksums"];
+    assert_eq!(
+        (&sign["type"], &sign["default"]),
+        (&"boolean".into(), &false.into())
+    );
     for token in [
         ".cutwater-npm-token",
         ".cutwater-crates-io-token",
+        ".cutwater-sign-checksums-false",
         ".cutwater-tool",
     ] {
         assert_eq!(jobs[token].get("id_tokens"), None, "{token}");

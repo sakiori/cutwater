@@ -262,6 +262,9 @@ pub trait Forge {
     /// The files of a version of a package in the generic package registry.
     fn package_files(&self, package: &str, version: &str) -> Result<Vec<PackageFile>>;
 
+    /// The content of a file of the generic package registry.
+    fn package_file(&self, package: &str, version: &str, file: &str) -> Result<Vec<u8>>;
+
     /// Uploads a file to a version of a package in the generic package
     /// registry.
     fn upload_package_file(

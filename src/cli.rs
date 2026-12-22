@@ -57,9 +57,9 @@ enum Command {
     Goal(GoalArgs),
     /// Publish the release, in a pipeline of the default branch: in the
     /// pipeline of a unit's release commit, publish what its registry lacks
-    /// in dependency order, upload its release assets, then tag the release
-    /// commit and create the GitLab release; in later pipelines, check that
-    /// earlier releases were published.
+    /// in dependency order, upload its release assets and their SHA256SUMS,
+    /// then tag the release commit and create the GitLab release; in later
+    /// pipelines, check that earlier releases were published.
     Publish(PublishArgs),
     /// Name the units this commit releases: those whose release commit is
     /// HEAD, which the pipeline of this commit publishes, one per line with
@@ -121,6 +121,13 @@ pub struct PublishArgs {
     /// to any registry or to GitLab.
     #[arg(long)]
     pub dry_run: bool,
+    /// Sign the SHA256SUMS of every release this run makes with this
+    /// cosign, a path or a name on the PATH, and the job's ID token in
+    /// COSIGN_ID_TOKEN, before anything is published, and add the
+    /// signature to the release as SHA256SUMS.sigstore.json. The CI
+    /// component passes it with the input `sign-checksums`.
+    #[arg(long, value_name = "COSIGN")]
+    pub sign_with: Option<std::path::PathBuf>,
     /// Print the record of the run as JSON on standard output: what was
     /// published, uploaded and tagged, and what was found present.
     #[arg(long)]

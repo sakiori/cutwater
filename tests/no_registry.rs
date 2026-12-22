@@ -117,6 +117,20 @@ const KVM_FILES: [(&str, &str); 2] = [
 ];
 const KEENETIC_FILES: [(&str, &str); 1] = [("keenetic-linux-amd64", "keenetic for linux")];
 
+/// `files`, in the order of their names, with the `SHA256SUMS` that
+/// `publish` writes over them.
+fn listed(files: &[(&'static str, &'static str)]) -> Vec<(&'static str, &'static str)> {
+    let sums: String = files
+        .iter()
+        .map(|(name, content)| {
+            format!("{}  {name}\n", cutwater::assets::sha256(content.as_bytes()))
+        })
+        .collect();
+    let mut files = files.to_vec();
+    files.push(("SHA256SUMS", sums.leak()));
+    files
+}
+
 /// The links of a release to `files` of the generic package `package`.
 fn links(
     gitlab: &GitLab,
@@ -560,6 +574,9 @@ fn release_is_the_tag_the_release_and_the_files() {
         "PUT",
         &format!("{generic}/keenetic/0.1.0/keenetic-linux-amd64"),
     );
+    for package in ["kvm/0.3.0", "keenetic/0.1.0"] {
+        gitlab.capture("PUT", &format!("{generic}/{package}/SHA256SUMS"));
+    }
     let (create, releases) = gitlab.releases();
     let assert = publish(&repo, &gitlab, &registry)
         .arg("--json")
@@ -601,7 +618,10 @@ fn release_is_the_tag_the_release_and_the_files() {
         .iter()
         .map(|link| link["name"].as_str().unwrap())
         .collect();
-    assert_eq!(linked, ["kvm-darwin-arm64", "kvm-linux-amd64"]);
+    assert_eq!(
+        linked,
+        ["kvm-darwin-arm64", "kvm-linux-amd64", "SHA256SUMS"]
+    );
     assert_eq!(registry.queries(), "");
 }
 
@@ -617,16 +637,20 @@ fn half_published_release_is_completed() {
     gitlab.release_with(
         "keenetic-v0.1.0",
         &release,
-        &links(&gitlab, "keenetic", "0.1.0", &KEENETIC_FILES),
+        &links(&gitlab, "keenetic", "0.1.0", &listed(&KEENETIC_FILES)),
     );
     gitlab.tag("kvm-v0.3.0", &release, false);
     gitlab.packages(&[
         ("kvm", "0.3.0", &KVM_FILES[1..]),
-        ("keenetic", "0.1.0", &KEENETIC_FILES),
+        ("keenetic", "0.1.0", &listed(&KEENETIC_FILES)),
     ]);
     let (upload, uploads) = gitlab.capture(
         "PUT",
         "/api/v4/projects/7/packages/generic/kvm/0.3.0/kvm-darwin-arm64",
+    );
+    let (sums, _) = gitlab.capture(
+        "PUT",
+        "/api/v4/projects/7/packages/generic/kvm/0.3.0/SHA256SUMS",
     );
     let (create, releases) = gitlab.releases();
     let assert = publish(&repo, &gitlab, &registry)
@@ -637,6 +661,7 @@ fn half_published_release_is_completed() {
             "Created the release of the existing tag `kvm-v0.3.0`.",
         ));
     upload.expect(1).assert();
+    sums.expect(1).assert();
     assert_eq!(uploads.raw(), [b"kvm for macOS".to_vec()]);
     create.expect(1).assert();
     assert_eq!(releases.json()[0]["tag_name"], json!("kvm-v0.3.0"));
@@ -644,6 +669,7 @@ fn half_published_release_is_completed() {
     assert_eq!(
         states(&record, "assets", "file"),
         [
+            pair("SHA256SUMS", "uploaded"),
             pair("kvm-darwin-arm64", "uploaded"),
             pair("kvm-linux-amd64", "present")
         ]
@@ -660,8 +686,9 @@ fn half_published_release_is_completed() {
 /// The mock of the release of [`released_tools`] published in full.
 fn published(release: &str) -> GitLab {
     let gitlab = GitLab::new();
-    let linked = links(&gitlab, "kvm", "0.3.0", &KVM_FILES);
-    published_with(gitlab, release, &linked, &KVM_FILES)
+    let files = listed(&KVM_FILES);
+    let linked = links(&gitlab, "kvm", "0.3.0", &files);
+    published_with(gitlab, release, &linked, &files)
 }
 
 /// The mock of the release of [`released_tools`] with `keenetic` published
@@ -677,11 +704,11 @@ fn published_with(
     gitlab.release_with(
         "keenetic-v0.1.0",
         release,
-        &links(&gitlab, "keenetic", "0.1.0", &KEENETIC_FILES),
+        &links(&gitlab, "keenetic", "0.1.0", &listed(&KEENETIC_FILES)),
     );
     gitlab.packages(&[
         ("kvm", "0.3.0", held),
-        ("keenetic", "0.1.0", &KEENETIC_FILES),
+        ("keenetic", "0.1.0", &listed(&KEENETIC_FILES)),
     ]);
     gitlab
 }
@@ -728,7 +755,7 @@ fn release_without_the_files_is_completed() {
     gitlab.release_with(
         "keenetic-v0.1.0",
         &release,
-        &links(&gitlab, "keenetic", "0.1.0", &KEENETIC_FILES),
+        &links(&gitlab, "keenetic", "0.1.0", &listed(&KEENETIC_FILES)),
     );
     // The release of `kvm` exists and links one of its two files.
     gitlab.release_with(
@@ -738,11 +765,15 @@ fn release_without_the_files_is_completed() {
     );
     gitlab.packages(&[
         ("kvm", "0.3.0", &KVM_FILES[1..]),
-        ("keenetic", "0.1.0", &KEENETIC_FILES),
+        ("keenetic", "0.1.0", &listed(&KEENETIC_FILES)),
     ]);
     let (upload, _) = gitlab.capture(
         "PUT",
         "/api/v4/projects/7/packages/generic/kvm/0.3.0/kvm-darwin-arm64",
+    );
+    let (sums, _) = gitlab.capture(
+        "PUT",
+        "/api/v4/projects/7/packages/generic/kvm/0.3.0/SHA256SUMS",
     );
     let (link, linked) = gitlab.capture(
         "POST",
@@ -754,10 +785,12 @@ fn release_without_the_files_is_completed() {
         .assert()
         .success()
         .stderr(contains(
-            "Added the files that the release of `kvm-v0.3.0` lacked: `kvm-darwin-arm64`.",
+            "Added the files that the release of `kvm-v0.3.0` lacked: `kvm-darwin-arm64`, \
+             `SHA256SUMS`.",
         ));
     upload.expect(1).assert();
-    link.expect(1).assert();
+    sums.expect(1).assert();
+    link.expect(2).assert();
     create.assert();
     let sent = String::from_utf8(linked.raw().remove(0)).unwrap();
     assert!(sent.contains("name=kvm-darwin-arm64"), "{sent}");
@@ -843,11 +876,11 @@ fn complete_release_with_files_built_again_passes() {
     let (repo, release) = released_tools();
     let registry = Registry::new(&[]);
     let gitlab = GitLab::new();
-    let linked = links(&gitlab, "kvm", "0.3.0", &KVM_FILES);
-    let rebuilt = [
+    let rebuilt = listed(&[
         ("kvm-darwin-arm64", "another build"),
         ("kvm-linux-amd64", "kvm for linux"),
-    ];
+    ]);
+    let linked = links(&gitlab, "kvm", "0.3.0", &rebuilt);
     let mut gitlab = published_with(gitlab, &release, &linked, &rebuilt);
     let writes = gitlab.no_writes();
     let assert = publish(&repo, &gitlab, &registry)
@@ -1010,7 +1043,7 @@ fn finished_release_is_judged_by_its_own_configuration() {
     for changed in [
         config.replace(
             "assets = [\"dist/kvm-*\"]",
-            "assets = [\"dist/kvm-*\", \"dist/SHA256SUMS\"]",
+            "assets = [\"dist/kvm-*\", \"dist/kvm.sbom\"]",
         ),
         config.replace(
             "assets = [\"dist/kvm-*\"]",
@@ -1076,12 +1109,12 @@ fn foreign_file_in_the_package_is_ignored() {
     gitlab.release_with(
         "keenetic-v0.1.0",
         &release,
-        &links(&gitlab, "keenetic", "0.1.0", &KEENETIC_FILES),
+        &links(&gitlab, "keenetic", "0.1.0", &listed(&KEENETIC_FILES)),
     );
     gitlab.no_tag("kvm-v0.3.0");
     gitlab.packages(&[
         ("kvm", "0.3.0", &[sbom]),
-        ("keenetic", "0.1.0", &KEENETIC_FILES),
+        ("keenetic", "0.1.0", &listed(&KEENETIC_FILES)),
     ]);
     let (upload, _) = gitlab.capture_matching(
         "PUT",
@@ -1092,14 +1125,16 @@ fn foreign_file_in_the_package_is_ignored() {
         .arg("--json")
         .assert()
         .success();
-    upload.expect(2).assert();
+    upload.expect(3).assert();
     assert!(!releases.json()[0].to_string().contains("sbom"));
     assert!(!String::from_utf8_lossy(&assert.get_output().stdout).contains("sbom"));
 
-    let held = [KVM_FILES[0], KVM_FILES[1], sbom];
+    let files = listed(&KVM_FILES);
+    let mut held = files.clone();
+    held.push(sbom);
     let complete = || {
         let gitlab = GitLab::new();
-        let linked = links(&gitlab, "kvm", "0.3.0", &KVM_FILES);
+        let linked = links(&gitlab, "kvm", "0.3.0", &files);
         published_with(gitlab, &release, &linked, &held)
     };
     // The job runs again: nothing is missing, and nothing is claimed.
@@ -1136,9 +1171,9 @@ fn foreign_file_in_the_package_is_ignored() {
 }
 
 /// A file that an interrupted run uploaded and this one does not build is
-/// one of the release's files all the same, so the release links it: later
-/// pipelines would miss it. Nothing built now accounts for it, so a warning
-/// names it, before anything is written as well.
+/// one of the release's files all the same, so the release links it, as later
+/// pipelines would miss it, and its checksums name it. Nothing built now
+/// accounts for it, so a warning says so, before anything is written as well.
 #[test]
 fn file_of_an_interrupted_run_is_linked_and_named() {
     let (repo, release) = released_tools();
@@ -1147,13 +1182,17 @@ fn file_of_an_interrupted_run_is_linked_and_named() {
     gitlab.release_with(
         "keenetic-v0.1.0",
         &release,
-        &links(&gitlab, "keenetic", "0.1.0", &KEENETIC_FILES),
+        &links(&gitlab, "keenetic", "0.1.0", &listed(&KEENETIC_FILES)),
     );
     gitlab.no_tag("kvm-v0.3.0");
     gitlab.packages(&[
         ("kvm", "0.3.0", &KVM_FILES),
-        ("keenetic", "0.1.0", &KEENETIC_FILES),
+        ("keenetic", "0.1.0", &listed(&KEENETIC_FILES)),
     ]);
+    let (_, sums) = gitlab.capture(
+        "PUT",
+        "/api/v4/projects/7/packages/generic/kvm/0.3.0/SHA256SUMS",
+    );
     let (_, releases) = gitlab.releases();
     let left = "`kvm-darwin-arm64`, which an earlier run uploaded for `kvm` 0.3.0 and this one did \
                 not build";
@@ -1178,10 +1217,15 @@ fn file_of_an_interrupted_run_is_linked_and_named() {
         .map(|link| link["name"].as_str().unwrap().to_string())
         .collect();
     linked.sort();
-    assert_eq!(linked, ["kvm-darwin-arm64", "kvm-linux-amd64"]);
+    assert_eq!(
+        linked,
+        ["SHA256SUMS", "kvm-darwin-arm64", "kvm-linux-amd64"]
+    );
+    assert_eq!(sums.raw(), [listed(&KVM_FILES)[2].1.as_bytes().to_vec()]);
     assert_eq!(
         states(&record(&assert.get_output().stdout), "assets", "file"),
         [
+            pair("SHA256SUMS", "uploaded"),
             pair("kvm-darwin-arm64", "present"),
             pair("kvm-linux-amd64", "present")
         ]
@@ -1220,12 +1264,12 @@ fn interrupted_release_built_to_other_bytes_names_the_package_to_delete() {
     gitlab.release_with(
         "keenetic-v0.1.0",
         &release,
-        &links(&gitlab, "keenetic", "0.1.0", &KEENETIC_FILES),
+        &links(&gitlab, "keenetic", "0.1.0", &listed(&KEENETIC_FILES)),
     );
     gitlab.no_tag("kvm-v0.3.0");
     gitlab.packages(&[
         ("kvm", "0.3.0", &[("kvm-darwin-arm64", "another build")]),
-        ("keenetic", "0.1.0", &KEENETIC_FILES),
+        ("keenetic", "0.1.0", &listed(&KEENETIC_FILES)),
     ]);
     let writes = gitlab.no_writes();
     publish(&repo, &gitlab, &Registry::new(&[]))
@@ -1258,8 +1302,10 @@ fn incomplete_release_built_to_other_bytes_keeps_its_files() {
         .stderr(contains(
             "a published file is never replaced. The release `kvm-v0.3.0` is out, so leave its \
              files as they are. To complete it (it does not link `kvm-linux-amd64`, which the \
-             generic package `kvm` 0.3.0 holds), run the job again with the files it was built \
-             from, or link on GitLab",
+             generic package `kvm` 0.3.0 holds; the generic package `kvm` 0.3.0 holds no \
+             `SHA256SUMS`), run the job again with the files it was built from, over which \
+             `publish` writes `SHA256SUMS`; where those cannot be built again, release a new \
+             version",
         ))
         .stderr(contains("by hand").not());
     for mock in writes {
@@ -1269,13 +1315,13 @@ fn incomplete_release_built_to_other_bytes_keeps_its_files() {
 
 /// Two tools built from shared code and released together: a fixed group
 /// under one tag `v<version>`, which the tags of earlier releases name, with
-/// a checksum file that belongs to one of them. A unit added later leaves
+/// one checksum file over the files of both. A unit added later leaves
 /// the group's tags as they are.
 #[test]
 fn fixed_group_of_tools_under_one_tag() {
     let config = "[[unit]]\nname = \"kvm\"\npath = \"cmd/kvm\"\nadapter = \"none\"\n\
                   built-from = [\"/internal/\", \"/go.mod\", \"/go.sum\"]\n\
-                  assets = [\"dist/kvm-*\", \"dist/SHA256SUMS\"]\n\n\
+                  assets = [\"dist/kvm-*\"]\n\n\
                   [[unit]]\nname = \"keenetic\"\npath = \"cmd/keenetic\"\nadapter = \"none\"\n\
                   built-from = [\"/internal/\", \"/go.mod\", \"/go.sum\"]\n\
                   assets = [\"dist/keenetic-*\"]\n\n\
@@ -1360,7 +1406,6 @@ fn fixed_group_of_tools_under_one_tag() {
 
     repo.write("dist/kvm-linux-amd64", "kvm");
     repo.write("dist/keenetic-linux-amd64", "keenetic");
-    repo.write("dist/SHA256SUMS", "sums");
     let registry = Registry::new(&[]);
     let mut gitlab = GitLab::new();
     gitlab.no_tag("v0.6.0");
@@ -1518,12 +1563,17 @@ fn fixed_group_with_a_registry_unit() {
         "PUT",
         "/api/v4/projects/7/packages/generic/acme/1.5.0/acme-1.5.0-linux-amd64",
     );
+    let (sums, _) = gitlab.capture(
+        "PUT",
+        "/api/v4/projects/7/packages/generic/acme/1.5.0/SHA256SUMS",
+    );
     let (create, releases) = gitlab.releases();
     let assert = publish(&repo, &gitlab, &registry)
         .arg("--json")
         .assert()
         .success();
     upload.expect(1).assert();
+    sums.expect(1).assert();
     create.expect(1).assert();
     assert_eq!(releases.json()[0]["tag_name"], json!("v1.5.0"));
     assert_eq!(releases.json()[0]["ref"], json!(release));
@@ -1611,6 +1661,10 @@ fn crate_that_is_not_published() {
     let (upload, _) = gitlab.capture(
         "PUT",
         "/api/v4/projects/7/packages/generic/server/0.1.0/server-0.1.0.tar.gz",
+    );
+    gitlab.capture(
+        "PUT",
+        "/api/v4/projects/7/packages/generic/server/0.1.0/SHA256SUMS",
     );
     let (create, releases) = gitlab.releases();
     let assert = publish(&repo, &gitlab, &registry)
