@@ -53,11 +53,12 @@
     },
     "npm": {
       "description": "The npm adapter's settings. Its discovery finds the packages of a\npnpm workspace (`pnpm-workspace.yaml`), an npm workspace\n(`workspaces` in `package.json`) or a single `package.json`, at the\nrepository root.",
-      "$ref": "#/$defs/AdapterSettings",
+      "$ref": "#/$defs/NpmSettings",
       "default": {
         "discover": false,
         "exclude": [],
-        "tag": null
+        "tag": null,
+        "token-variable": null
       }
     },
     "publish": {
@@ -229,6 +230,40 @@
         "units"
       ]
     },
+    "NpmSettings": {
+      "description": "How the npm adapter discovers units, how its units are tagged, and how\nnpm authenticates when `publish` publishes them.",
+      "type": "object",
+      "properties": {
+        "discover": {
+          "description": "Whether the publishable packages are units. Private npm packages\nnever are.",
+          "type": "boolean",
+          "default": false
+        },
+        "exclude": {
+          "description": "Names of discovered packages that are not units.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "tag": {
+          "description": "The template of the release tags of the npm units that set none of\ntheir own, with the placeholders `{unit}` and `{version}`. Default:\n`v{version}` when the repository has one unit, `{unit}-v{version}`\notherwise.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "token-variable": {
+          "description": "The environment variable that holds the token of the npm registry.\nWhile it is set, npm receives, for its questions to the registry and\nits publications, a temporary user configuration in place of\n`~/.npmrc`, which names the variable as the token of the registry in\nthe package's `publishConfig.registry`; the file never holds the\ntoken. For a package that names no registry it is npm's public\nregistry, and only where npm's own configuration sends the package\nthere too; otherwise `publish` stops and asks for\n`publishConfig.registry`. No other process receives the variable, so\nit is one of the project's own, never one GitLab sets for every job,\nsuch as `CI_JOB_TOKEN`.\nWhere it is unset, `publish` publishes only with the job's ID token\nfor npm's trusted publishing, `NPM_ID_TOKEN`, and fails before it\npublishes anything without one. Default: none, and npm authenticates\nas its own configuration says.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
     "PublishSettings": {
       "description": "How `publish` publishes.",
       "type": "object",
@@ -259,7 +294,7 @@
           ]
         },
         "assets": {
-          "description": "Patterns of the release assets, relative to the repository root, in\nglob syntax: files that CI builds before `publish`, which uploads\nthem to the project's generic package registry and links them from\nthe release. Every pattern must match a file.",
+          "description": "Patterns of the release assets, relative to the repository root, in\nglob syntax: files that CI builds before `publish`, which uploads\nthem to the project's generic package registry and links them from\nthe release. Every pattern must match a file. `{version}` stands for\nthe version the unit releases, so that a pattern can name one file.",
           "type": [
             "array",
             "null"
@@ -295,6 +330,16 @@
             "string",
             "null"
           ]
+        },
+        "required-files": {
+          "description": "Files the published package of an npm unit must hold, relative to\nthe package's root, with `/` separators and without patterns: files\nthat CI builds or stages before `publish`. `publish` looks for them\nin the packed archives before it publishes anything, and fails with\nthe missing ones.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
         },
         "shipped": {
           "description": "Patterns of the files the unit ships, relative to its path, in the\nsyntax of `.gitignore`: a pattern naming a directory covers everything\nunder it, a pattern starting with `!` excludes, and the last pattern\nthat applies to a file decides. Without patterns, or with exclusions\nonly, every file under the path is shipped. Whatever the patterns\nsay, a unit never ships the files of units nested under it, nor\n`.changeset/` or `.cutwater/`.",

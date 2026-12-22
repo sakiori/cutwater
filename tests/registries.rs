@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 
 use common::Repo;
 use common::publish::{GitLab, TOKEN};
+use predicates::prelude::*;
 use predicates::str::contains;
 use serde_json::json;
 
@@ -53,6 +54,8 @@ struct Verdaccio {
     _server: Server,
     dir: tempfile::TempDir,
     url: String,
+    /// The user's token, which `npmrc` holds too.
+    token: String,
 }
 
 impl Verdaccio {
@@ -107,19 +110,17 @@ impl Verdaccio {
             .output()
             .unwrap();
         assert!(token.status.success(), "{token:?}");
-        let token = String::from_utf8(token.stdout).unwrap();
+        let token = String::from_utf8(token.stdout).unwrap().trim().to_string();
         std::fs::write(
             dir.path().join("npmrc"),
-            format!(
-                "//127.0.0.1:{port}/:_authToken={}\nregistry={url}\n",
-                token.trim()
-            ),
+            format!("//127.0.0.1:{port}/:_authToken={token}\nregistry={url}\n"),
         )
         .unwrap();
         Verdaccio {
             _server: server,
             dir,
             url,
+            token,
         }
     }
 
@@ -327,6 +328,78 @@ fn npm_workspace_to_verdaccio() {
     assert_eq!(
         states(&assert.get_output().stdout),
         [pair("@acme/core", "present"), pair("@acme/api", "present")]
+    );
+}
+
+/// npm itself takes the token from the variable the configuration names:
+/// no npmrc of the environment holds it, and the registry lets only an
+/// authenticated user publish.
+#[test]
+#[ignore = "needs Verdaccio; CI's test-registries job runs it"]
+fn npm_token_from_the_named_variable_to_verdaccio() {
+    let registry = Verdaccio::start();
+    let repo = Repo::with(
+        "[npm]\ndiscover = true\ntoken-variable = \"REGISTRY_TOKEN\"\n\n\
+         [[unit]]\nname = \"@acme/core\"\nrequired-files = [\"index.js\"]\n",
+        &[
+            (
+                "package.json",
+                &format!(
+                    "{{\n  \"name\": \"@acme/core\",\n  \"version\": \"2.0.0\",\n  \
+                     \"scripts\": {{ \"prepack\": \"test -z \\\"$REGISTRY_TOKEN\\\"\" }},\n  \
+                     \"publishConfig\": {{ \"registry\": \"{}\" }}\n}}\n",
+                    registry.url
+                ),
+            ),
+            ("index.js", "export {};\n"),
+            (
+                ".cutwater/versions.toml",
+                "[units]\n\"@acme/core\" = \"2.0.0\"\n",
+            ),
+            ("CHANGELOG.md", "# @acme/core\n\n## 2.0.0\n\n- Core.\n"),
+        ],
+    );
+    // Without the variable nothing is published.
+    let mut gitlab = GitLab::new();
+    gitlab.no_tag("v2.0.0");
+    let writes = gitlab.no_writes();
+    publish(&repo, &gitlab, repo.path())
+        .assert()
+        .code(2)
+        .stderr(contains(
+            "`npm.token-variable` names REGISTRY_TOKEN, which is not set",
+        ));
+    for mock in writes {
+        mock.assert();
+    }
+
+    // npm sends the variable's value with its questions too: a token the
+    // registry refuses stops the run, and is not in what is said of it.
+    publish(&repo, &gitlab, repo.path())
+        .env("REGISTRY_TOKEN", "not-the-registry-s-token")
+        .assert()
+        .code(2)
+        .stderr(contains(
+            "`npm view @acme/core versions`: Unable to authenticate",
+        ))
+        .stderr(contains("not-the-registry-s-token").not())
+        .stdout(contains("not-the-registry-s-token").not());
+
+    let mut gitlab = GitLab::new();
+    gitlab.no_tag("v2.0.0");
+    let (create, _) = gitlab.releases();
+    let assert = publish(&repo, &gitlab, repo.path())
+        .env("REGISTRY_TOKEN", &registry.token)
+        .assert()
+        .success()
+        .stderr(contains(&registry.token).not());
+    create.expect(1).assert();
+    let output = assert.get_output();
+    assert!(!String::from_utf8_lossy(&output.stdout).contains(&registry.token));
+    assert_eq!(states(&output.stdout), [pair("@acme/core", "published")]);
+    assert_eq!(
+        registry.view("@acme/core"),
+        json!({"versions": ["2.0.0"], "dist-tags": {"latest": "2.0.0"}})
     );
 }
 

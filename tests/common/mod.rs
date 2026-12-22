@@ -226,11 +226,16 @@ fn isolated(mut cmd: Command, dir: &Path) -> Command {
 /// `npm publish <archive>` and `cargo publish --package <name>` add the
 /// version they publish, unless the package is set to fail, to accept
 /// versions without listing them yet, or to fail after accepting them. Every other command goes to the real tool. Each
-/// query and publication is logged, and so is every Cargo registry token
-/// and every ID token for crates.io that each stand-in receives.
+/// query and publication is logged, and so is every Cargo registry token,
+/// every ID token for crates.io, npm and Sigstore and every npm token in
+/// [`NPM_TOKEN`] that each stand-in receives, and every user configuration that npm is given
+/// with `--userconfig`, as it reads when npm runs.
 pub struct Registry {
     dir: tempfile::TempDir,
 }
+
+/// The variable the tests name as the one that holds the npm token.
+pub const NPM_TOKEN: &str = "CUTWATER_TEST_NPM_TOKEN";
 
 impl Registry {
     pub fn new(published: &[(&str, &[&str])]) -> Registry {
@@ -249,13 +254,18 @@ impl Registry {
         let tokens = dir.path().join("tokens").display().to_string();
         let sightings = |tool: &str| {
             format!(
-                "env | sed -n -e 's/^\\(CARGO_REGISTR[A-Z0-9_]*TOKEN\\)=.*/\\1/p' -e 's/^\\(CRATES_IO_ID_TOKEN\\)=.*/\\1/p' | \\\n  while read -r name; do echo \"{tool} $1 $name\" >> '{tokens}'; done\n"
+                "env | sed -n -e 's/^\\(CARGO_REGISTR[A-Z0-9_]*TOKEN\\)=.*/\\1/p' -e 's/^\\(CRATES_IO_ID_TOKEN\\)=.*/\\1/p' -e 's/^\\({NPM_TOKEN}\\)=.*/\\1/p' -e 's/^\\(NPM_ID_TOKEN\\)=.*/\\1/p' -e 's/^\\(SIGSTORE_ID_TOKEN\\)=.*/\\1/p' | \\\n  while read -r name; do echo \"{tool} $1 $name\" >> '{tokens}'; done\n"
             )
         };
         let real = |tool: &str| which::which(tool).unwrap().display().to_string();
         let npm = format!(
             r#"#!/bin/sh
-{npm_tokens}if [ "$1" = view ]; then
+{npm_tokens}for arg in "$@"; do
+  case "$arg" in
+    --userconfig=*) {{ echo "npm $1 ${{arg#--userconfig=}}"; cat "${{arg#--userconfig=}}"; }} >> '{userconfigs}' ;;
+  esac
+done
+if [ "$1" = view ]; then
   echo "npm $*" >> '{log}'
   file="{data}/$(printf '%s' "$2" | tr / %)"
   if [ ! -f "$file" ]; then
@@ -286,7 +296,8 @@ fi
 exec '{}' "$@"
 "#,
             real("npm"),
-            npm_tokens = sightings("npm")
+            npm_tokens = sightings("npm"),
+            userconfigs = dir.path().join("userconfigs").display()
         );
         let cargo = format!(
             r#"#!/bin/sh
@@ -466,6 +477,13 @@ exec '{cargo}' "$@"
     /// argument and the variable.
     pub fn token_sightings(&self) -> String {
         std::fs::read_to_string(self.dir.path().join("tokens")).unwrap_or_default()
+    }
+
+    /// The user configurations npm was given with `--userconfig`: for each
+    /// invocation a line with `npm`, its first argument and the file, and
+    /// then the file's lines as they read when npm ran.
+    pub fn userconfigs(&self) -> String {
+        std::fs::read_to_string(self.dir.path().join("userconfigs")).unwrap_or_default()
     }
 
     /// The queries and publications the stand-ins answered, one per line.

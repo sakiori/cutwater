@@ -2645,3 +2645,625 @@ fn failed_publication_does_not_prolong_the_wait() {
         "{queries}"
     );
 }
+
+/// [`CONFIG`] with the npm token named by its variable.
+const TOKEN_CONFIG: &str = "[npm]\ndiscover = true\ntoken-variable = \"CUTWATER_TEST_NPM_TOKEN\"\n";
+const NPM_TOKEN_VALUE: &str = "npm_Zx8Qv1sEcReTtOkEnVaLuE0123456789abcd";
+/// The one line npm's temporary user configuration may hold.
+const NPMRC_LINE: &str = "//registry.npmjs.org/:_authToken=${CUTWATER_TEST_NPM_TOKEN}";
+
+/// The files below `dir` whose content holds `text`.
+fn files_holding(dir: &std::path::Path, text: &str) -> Vec<std::path::PathBuf> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() && !path.is_symlink() {
+            found.extend(files_holding(&path, text));
+        } else if let Ok(content) = std::fs::read(&path)
+            && content
+                .windows(text.len())
+                .any(|window| window == text.as_bytes())
+        {
+            found.push(path);
+        }
+    }
+    found
+}
+
+/// The names of what `dir`, the temporary directory of a run, holds
+/// after it, but for the compile cache Node.js keeps there.
+fn left_in(dir: &std::path::Path) -> Vec<String> {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name != "node-compile-cache")
+        .collect()
+}
+
+/// The user configurations the stand-in npm was given: the commands they
+/// were given to, the files, and the distinct lines the files held.
+fn userconfigs(registry: &Registry) -> (Vec<String>, Vec<std::path::PathBuf>, Vec<String>) {
+    let (mut commands, mut files, mut lines) = (Vec::new(), Vec::new(), Vec::new());
+    for line in registry.userconfigs().lines() {
+        match line.strip_prefix("npm ") {
+            Some(invocation) => {
+                let (command, file) = invocation.split_once(' ').unwrap();
+                commands.push(command.to_string());
+                files.push(std::path::PathBuf::from(file));
+            }
+            None => lines.push(line.to_string()),
+        }
+    }
+    lines.sort();
+    lines.dedup();
+    (commands, files, lines)
+}
+
+/// The token reaches npm only as the name of its variable: in a user
+/// configuration that exists while npm runs, for npm's questions and its
+/// publications and never for packing. Its value is in no file, no
+/// argument and no output.
+#[test]
+fn npm_token_is_named_to_npm_and_written_nowhere() {
+    let (repo, _, _) = workspace_with(TOKEN_CONFIG);
+    let registry = Registry::new(&[("core", &["1.0.0"]), ("api", &["1.4.2"])]);
+    let mut gitlab = GitLab::new();
+    gitlab.no_tag("core-v2.0.0");
+    gitlab.no_tag("api-v1.4.3");
+    gitlab.releases();
+    let temporary = tempfile::tempdir().unwrap();
+
+    let assert = publish(&repo, &gitlab, &registry)
+        .arg("--json")
+        .env(common::NPM_TOKEN, NPM_TOKEN_VALUE)
+        .env("TMPDIR", temporary.path())
+        .assert()
+        .success();
+    let output = assert.get_output();
+    assert_eq!(
+        states(&record(&output.stdout)),
+        [pair("core", "published"), pair("api", "published")]
+    );
+
+    let (commands, files, lines) = userconfigs(&registry);
+    assert_eq!(lines, [NPMRC_LINE]);
+    // Each unit: asked about, its `latest` asked for, published, and asked
+    // about again until listed.
+    assert_eq!(commands.iter().filter(|c| *c == "publish").count(), 2);
+    assert!(commands.iter().filter(|c| *c == "view").count() >= 6);
+    assert_eq!(
+        registry.queries().matches("--userconfig=").count(),
+        commands.len(),
+        "every question and publication is given the configuration"
+    );
+    for file in &files {
+        assert!(file.starts_with(temporary.path()), "{}", file.display());
+        assert!(!file.exists(), "{} is left behind", file.display());
+    }
+    // Only `view` and `publish` saw the variable: packing, which runs the
+    // packages' lifecycle scripts, did not.
+    let sightings = registry.token_sightings();
+    assert!(sightings.contains("npm view CUTWATER_TEST_NPM_TOKEN"));
+    assert!(sightings.contains("npm publish CUTWATER_TEST_NPM_TOKEN"));
+    assert!(!sightings.contains("npm pack"), "{sightings}");
+
+    for text in [
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+        registry.queries().into(),
+        registry.userconfigs().into(),
+    ] {
+        assert!(!text.contains(NPM_TOKEN_VALUE), "{text}");
+    }
+    for dir in [repo.path(), temporary.path()] {
+        assert_eq!(
+            files_holding(dir, NPM_TOKEN_VALUE),
+            Vec::<std::path::PathBuf>::new()
+        );
+    }
+    assert_eq!(left_in(temporary.path()), Vec::<String>::new());
+}
+
+/// A failed publication removes the configuration as well, and a registry
+/// that repeats the token in its answer does not get it into the output.
+#[test]
+fn npm_token_stays_out_of_a_failure() {
+    let (repo, _, _) = workspace_with(TOKEN_CONFIG);
+    let registry = Registry::new(&[("core", &["1.0.0"]), ("api", &["1.4.2"])]);
+    registry.fail(
+        "core",
+        &format!("npm error code E401\nnpm error 401 Unauthorized - bearer {NPM_TOKEN_VALUE}"),
+    );
+    let mut gitlab = GitLab::new();
+    gitlab.no_tag("core-v2.0.0");
+    gitlab.no_tag("api-v1.4.3");
+    let temporary = tempfile::tempdir().unwrap();
+
+    let assert = publish(&repo, &gitlab, &registry)
+        .arg("--json")
+        .env(common::NPM_TOKEN, NPM_TOKEN_VALUE)
+        .env("TMPDIR", temporary.path())
+        .assert()
+        .code(2)
+        .stderr(contains(
+            "`npm publish` failed: npm error code E401\nnpm error 401 Unauthorized - bearer (the \
+             value of CUTWATER_TEST_NPM_TOKEN)",
+        ));
+    let output = assert.get_output();
+    assert!(!String::from_utf8_lossy(&output.stdout).contains(NPM_TOKEN_VALUE));
+    assert!(!String::from_utf8_lossy(&output.stderr).contains(NPM_TOKEN_VALUE));
+    let (commands, files, lines) = userconfigs(&registry);
+    assert_eq!(lines, [NPMRC_LINE]);
+    assert!(commands.iter().any(|command| command == "publish"));
+    for file in &files {
+        assert!(!file.exists(), "{} is left behind", file.display());
+    }
+    assert_eq!(left_in(temporary.path()), Vec::<String>::new());
+    assert_eq!(
+        files_holding(repo.path(), NPM_TOKEN_VALUE),
+        Vec::<std::path::PathBuf>::new()
+    );
+}
+
+/// A token variable that the job does not hold fails the run before
+/// anything is published, unless the job has an ID token for npm's trusted
+/// publishing, which then publishes as it does without the setting.
+#[test]
+fn unset_npm_token_variable_publishes_nothing() {
+    let (repo, _, _) = workspace_with(TOKEN_CONFIG);
+    let registry = Registry::new(&[("core", &["1.0.0"]), ("api", &["1.4.2"])]);
+    let mut gitlab = GitLab::new();
+    gitlab.no_tag("core-v2.0.0");
+    gitlab.no_tag("api-v1.4.3");
+    let writes = gitlab.no_writes();
+    for value in [None, Some("")] {
+        let mut command = publish(&repo, &gitlab, &registry);
+        if let Some(value) = value {
+            command.env(common::NPM_TOKEN, value);
+        }
+        command
+            .assert()
+            .code(2)
+            .stderr(contains(
+                "core, api: `npm.token-variable` names CUTWATER_TEST_NPM_TOKEN, which is not set \
+                 in this job, and the job has no ID token NPM_ID_TOKEN for npm's trusted \
+                 publishing either",
+            ))
+            .stdout(contains("Nothing was published, uploaded or tagged."));
+    }
+    for mock in writes {
+        mock.assert();
+    }
+    assert!(!registry.queries().contains("npm publish"));
+    assert_eq!(registry.userconfigs(), "");
+
+    let mut gitlab = GitLab::new();
+    gitlab.no_tag("core-v2.0.0");
+    gitlab.no_tag("api-v1.4.3");
+    gitlab.releases();
+    publish(&repo, &gitlab, &registry)
+        .env("NPM_ID_TOKEN", ID_TOKEN)
+        .assert()
+        .success();
+    assert_eq!(registry.queries().matches("npm publish").count(), 2);
+    assert_eq!(registry.userconfigs(), "");
+}
+
+/// A file a unit requires that its packed archive lacks fails the run
+/// before anything is published, naming the files; once they are there, the
+/// archive that was checked is the one published.
+#[test]
+fn required_files_missing_from_the_packed_archive() {
+    let (repo, _, _) = workspace_with(
+        "[npm]\ndiscover = true\n\n[[unit]]\nname = \"api\"\n\
+         required-files = [\"package.json\", \"dist/index.js\", \"prebuilds/linux-x64/api.node\"]\n",
+    );
+    // What a pipeline builds is not committed.
+    repo.write(
+        "packages/api/package.json",
+        "{\n  \"name\": \"api\",\n  \"version\": \"1.4.3\",\n  \"dependencies\": {\"core\": \
+         \"^2.0.0\"},\n  \"scripts\": {\"prepack\": \"echo packed >> ../../packed\"}\n}\n",
+    );
+    repo.write("packages/api/dist/index.d.ts", "export {};\n");
+    let registry = Registry::new(&[("core", &["1.0.0"]), ("api", &["1.4.2"])]);
+    let mut gitlab = GitLab::new();
+    gitlab.no_tag("core-v2.0.0");
+    gitlab.no_tag("api-v1.4.3");
+    let writes = gitlab.no_writes();
+    publish(&repo, &gitlab, &registry)
+        .assert()
+        .code(2)
+        .stderr(contains(
+            "api: the packed archive lacks `dist/index.js`, `prebuilds/linux-x64/api.node`, \
+             which `required-files` names; build or stage them before `publish`",
+        ))
+        .stdout(contains("Nothing was published, uploaded or tagged."));
+    for mock in writes {
+        mock.assert();
+    }
+    // `core`, which comes first and requires nothing, is not published
+    // either.
+    assert!(!registry.queries().contains("npm publish"));
+
+    repo.write("packages/api/dist/index.js", "export {};\n");
+    repo.write("packages/api/prebuilds/linux-x64/api.node", "binary");
+    std::fs::remove_file(repo.path().join("packed")).unwrap();
+    let mut gitlab = GitLab::new();
+    gitlab.no_tag("core-v2.0.0");
+    gitlab.no_tag("api-v1.4.3");
+    gitlab.releases();
+    publish(&repo, &gitlab, &registry).assert().success();
+    assert_eq!(registry.versions("api"), ["1.4.2", "1.4.3"]);
+    assert_eq!(
+        std::fs::read_to_string(repo.path().join("packed")).unwrap(),
+        "packed\n",
+        "the package is packed once, for the check and the publication"
+    );
+}
+
+/// `{version}` in an asset pattern names the file of the release: a file of
+/// another version beside it is no asset, and a release whose file is
+/// missing says which file it looked for.
+#[test]
+fn release_assets_named_with_the_version() {
+    let repo = Repo::with(
+        "[npm]\ndiscover = true\n\n[[unit]]\nname = \"@acme/cli\"\n\
+         assets = [\"dist/cli-{version}-linux.tar.gz\", \"dist/{version}/SHA256SUMS\"]\n",
+        &[
+            ("package.json", &package_json("@acme/cli", "1.0.0", "")),
+            (
+                ".cutwater/versions.toml",
+                "[units]\n\"@acme/cli\" = \"1.0.0\"\n",
+            ),
+            (
+                "CHANGELOG.md",
+                "# @acme/cli\n\n## 1.0.0\n\n### Major Changes\n\n- First.\n",
+            ),
+        ],
+    );
+    repo.write("dist/cli-0.9.0-linux.tar.gz", "old");
+    repo.write("dist/cli-1.0.0-linux.tar.gz", "linux");
+    let registry = Registry::new(&[("@acme/cli", &["1.0.0"])]);
+    let mut gitlab = GitLab::new();
+    gitlab.no_tag("v1.0.0");
+    let writes = gitlab.no_writes();
+    publish(&repo, &gitlab, &registry)
+        .assert()
+        .code(1)
+        .stderr(contains(
+            "the asset pattern `dist/{version}/SHA256SUMS`, `dist/1.0.0/SHA256SUMS` for this \
+             release, of unit `@acme/cli` matches no file",
+        ));
+    for mock in writes {
+        mock.assert();
+    }
+
+    repo.write("dist/1.0.0/SHA256SUMS", "sums");
+    let mut gitlab = GitLab::new();
+    gitlab.no_tag("v1.0.0");
+    gitlab.get("/api/v4/projects/7/packages", "[]");
+    let generic = "/api/v4/projects/7/packages/generic/-acme-cli/1.0.0";
+    let (archive, _) = gitlab.capture("PUT", &format!("{generic}/cli-1.0.0-linux.tar.gz"));
+    let (sums, _) = gitlab.capture("PUT", &format!("{generic}/SHA256SUMS"));
+    gitlab.releases();
+    let assert = publish(&repo, &gitlab, &registry)
+        .arg("--json")
+        .assert()
+        .success();
+    archive.expect(1).assert();
+    sums.expect(1).assert();
+    let record = record(&assert.get_output().stdout);
+    let assets: Vec<&str> = record["assets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|asset| asset["file"].as_str().unwrap())
+        .collect();
+    assert_eq!(assets, ["cli-1.0.0-linux.tar.gz", "SHA256SUMS"]);
+}
+
+/// A project that kept its registry in `~/.npmrc` and names no registry in
+/// its packages: with the token variable set npm would no longer read that
+/// file, and would take the package, and the token, to the public registry.
+/// The run stops as the mistake of the configuration it is, before any
+/// request that carries the token.
+#[test]
+fn token_is_not_taken_to_the_public_registry_for_a_package_of_another() {
+    let (repo, _, _) = workspace_with(TOKEN_CONFIG);
+    let registry = Registry::new(&[("core", &["1.0.0"]), ("api", &["1.4.2"])]);
+    let mut gitlab = GitLab::new();
+    gitlab.no_tag("core-v2.0.0");
+    gitlab.no_tag("api-v1.4.3");
+    let writes = gitlab.no_writes();
+    let home = tempfile::tempdir().unwrap();
+    let npmrc = home.path().join("npmrc");
+    std::fs::write(&npmrc, "registry=https://npm.private.example/\n").unwrap();
+
+    publish(&repo, &gitlab, &registry)
+        .env(common::NPM_TOKEN, NPM_TOKEN_VALUE)
+        .env("npm_config_userconfig", &npmrc)
+        .assert()
+        .code(2)
+        .stderr(contains(
+            "packages/core/package.json: `npm.token-variable` names CUTWATER_TEST_NPM_TOKEN, and \
+             the package names no registry, but npm's configuration sends it to \
+             `https://npm.private.example/`, not to https://registry.npmjs.org/.",
+        ))
+        .stderr(contains(
+            "set `publishConfig.registry` in packages/core/package.json",
+        ))
+        .stderr(contains("once the registries answer").not())
+        .stdout(contains("once the registries answer").not());
+    for mock in writes {
+        mock.assert();
+    }
+    // npm was asked for its configuration alone, without the token.
+    assert_eq!(registry.queries(), "");
+    assert_eq!(registry.userconfigs(), "");
+    assert_eq!(registry.token_sightings(), "");
+
+    // The public registry in that file is the one the token is bound to.
+    std::fs::write(&npmrc, "registry=https://registry.npmjs.org\n").unwrap();
+    let mut gitlab = GitLab::new();
+    gitlab.no_tag("core-v2.0.0");
+    gitlab.no_tag("api-v1.4.3");
+    gitlab.releases();
+    publish(&repo, &gitlab, &registry)
+        .env(common::NPM_TOKEN, NPM_TOKEN_VALUE)
+        .env("npm_config_userconfig", &npmrc)
+        .assert()
+        .success();
+    assert_eq!(registry.queries().matches("npm publish").count(), 2);
+}
+
+/// The commonest way a project names a private registry: for its scope, in
+/// the user's npmrc. npm sends a scoped package to its scope's registry
+/// before the default one, so the scope's setting decides where the token
+/// may go, whichever registry `registry` names.
+#[test]
+fn token_follows_a_scoped_package_only_to_the_registry_of_its_scope() {
+    let repo = Repo::with(
+        TOKEN_CONFIG,
+        &[
+            (
+                ".cutwater/versions.toml",
+                "[units]\n\"@acme/api\" = \"1.0.0\"\n",
+            ),
+            ("package.json", &package_json("@acme/api", "1.0.0", "")),
+        ],
+    );
+    repo.write(
+        ".cutwater/versions.toml",
+        "[units]\n\"@acme/api\" = \"1.1.0\"\n",
+    );
+    repo.write("package.json", &package_json("@acme/api", "1.1.0", ""));
+    repo.write(
+        "CHANGELOG.md",
+        "# @acme/api\n\n## 1.1.0\n\n### Minor Changes\n\n- Add the export endpoint.\n",
+    );
+    repo.commit("Release");
+    let registry = Registry::new(&[("@acme/api", &["1.0.0"])]);
+    let mut gitlab = GitLab::new();
+    gitlab.no_tag("v1.1.0");
+    let writes = gitlab.no_writes();
+    let home = tempfile::tempdir().unwrap();
+    let npmrc = home.path().join("npmrc");
+    std::fs::write(&npmrc, "@acme:registry=https://npm.private.example/\n").unwrap();
+
+    publish(&repo, &gitlab, &registry)
+        .env(common::NPM_TOKEN, NPM_TOKEN_VALUE)
+        .env("npm_config_userconfig", &npmrc)
+        .assert()
+        .code(2)
+        .stderr(contains(
+            "package.json: `npm.token-variable` names CUTWATER_TEST_NPM_TOKEN, and the package \
+             names no registry, but npm's configuration sends it to \
+             `https://npm.private.example/`, not to https://registry.npmjs.org/.",
+        ))
+        .stderr(contains("once the registries answer").not())
+        .stdout(contains("once the registries answer").not());
+    for mock in writes {
+        mock.assert();
+    }
+    assert_eq!(registry.queries(), "");
+    assert_eq!(registry.userconfigs(), "");
+    assert_eq!(registry.token_sightings(), "");
+
+    // The scope's registry outranks the default one: a scope sent to the
+    // public registry takes the token there, whatever `registry` names.
+    std::fs::write(
+        &npmrc,
+        "registry=https://npm.private.example/\n@acme:registry=https://registry.npmjs.org/\n",
+    )
+    .unwrap();
+    let mut gitlab = GitLab::new();
+    gitlab.no_tag("v1.1.0");
+    gitlab.releases();
+    publish(&repo, &gitlab, &registry)
+        .env(common::NPM_TOKEN, NPM_TOKEN_VALUE)
+        .env("npm_config_userconfig", &npmrc)
+        .assert()
+        .success();
+    assert_eq!(registry.queries().matches("npm publish").count(), 1);
+    let (_, _, lines) = userconfigs(&registry);
+    assert_eq!(lines, [NPMRC_LINE]);
+}
+
+/// A `registry` that npm's configuration sets to nothing, as a project's
+/// `.npmrc` with a bare `registry=` does, leaves npm without a registry.
+/// That is a mistake of the configuration, said before any request, not a
+/// registry that did not answer.
+#[test]
+fn empty_registry_in_npm_s_configuration_is_a_configuration_error() {
+    let (repo, _, _) = workspace_with(TOKEN_CONFIG);
+    repo.write(".npmrc", "registry=\n");
+    let registry = Registry::new(&[("core", &["1.0.0"]), ("api", &["1.4.2"])]);
+    let mut gitlab = GitLab::new();
+    gitlab.no_tag("core-v2.0.0");
+    gitlab.no_tag("api-v1.4.3");
+    let writes = gitlab.no_writes();
+
+    publish(&repo, &gitlab, &registry)
+        .env(common::NPM_TOKEN, NPM_TOKEN_VALUE)
+        .assert()
+        .code(2)
+        .stderr(contains(
+            "packages/core/package.json: `npm.token-variable` names CUTWATER_TEST_NPM_TOKEN, and \
+             the package names no registry, but npm's configuration sets `registry` to nothing, \
+             so npm has no registry to send it to",
+        ))
+        .stderr(contains("once the registries answer").not())
+        .stdout(contains("once the registries answer").not());
+    for mock in writes {
+        mock.assert();
+    }
+    assert_eq!(registry.queries(), "");
+    assert_eq!(registry.userconfigs(), "");
+    assert_eq!(registry.token_sightings(), "");
+}
+
+/// Each of the job's credentials for npm reaches only the command that
+/// uses it: the token npm's questions and publications, the ID tokens for
+/// trusted publishing and provenance the publications. Packing, which runs
+/// a package's lifecycle scripts, and npm's reading of its configuration
+/// receive none. With both the token and the ID token, the run says which
+/// npm tries first.
+#[test]
+fn npm_s_credentials_reach_only_the_commands_that_use_them() {
+    let (repo, _, _) = workspace_with(TOKEN_CONFIG);
+    let registry = Registry::new(&[("core", &["1.0.0"]), ("api", &["1.4.2"])]);
+    let mut gitlab = GitLab::new();
+    gitlab.no_tag("core-v2.0.0");
+    gitlab.no_tag("api-v1.4.3");
+    gitlab.releases();
+    publish(&repo, &gitlab, &registry)
+        .env(common::NPM_TOKEN, NPM_TOKEN_VALUE)
+        .env("NPM_ID_TOKEN", ID_TOKEN)
+        .env("SIGSTORE_ID_TOKEN", ID_TOKEN)
+        .assert()
+        .success()
+        .stderr(contains(
+            "warning: the job holds both CUTWATER_TEST_NPM_TOKEN and NPM_ID_TOKEN: npm tries \
+             trusted publishing first",
+        ));
+    let mut sightings: Vec<String> = registry
+        .token_sightings()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    sightings.sort();
+    sightings.dedup();
+    assert_eq!(
+        sightings,
+        [
+            "npm publish CUTWATER_TEST_NPM_TOKEN",
+            "npm publish NPM_ID_TOKEN",
+            "npm publish SIGSTORE_ID_TOKEN",
+            "npm view CUTWATER_TEST_NPM_TOKEN",
+        ]
+    );
+}
+
+/// cargo, and with it the build scripts of the crates it builds, receives
+/// none of npm's credentials.
+#[test]
+fn cargo_receives_no_credentials_of_npm() {
+    let repo = Repo::with(
+        "[cargo]\ndiscover = true\n\n[npm]\ntoken-variable = \"CUTWATER_TEST_NPM_TOKEN\"\n",
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"tool\"\nversion = \"0.2.0\"\nedition = \"2021\"\n",
+            ),
+            ("src/lib.rs", ""),
+            (".cutwater/versions.toml", "[units]\ntool = \"0.2.0\"\n"),
+            ("CHANGELOG.md", "# tool\n\n## 0.2.0\n\n- Add.\n"),
+        ],
+    );
+    repo.run("cargo", &["generate-lockfile", "--offline"]);
+    repo.git(&["add", "Cargo.lock"]);
+    repo.git(&["commit", "--quiet", "--amend", "--no-edit"]);
+    let registry = Registry::new(&[("tool", &["0.1.0"])]);
+    let mut gitlab = GitLab::new();
+    gitlab.no_tag("v0.2.0");
+    gitlab.releases();
+    publish(&repo, &gitlab, &registry)
+        .env(common::NPM_TOKEN, NPM_TOKEN_VALUE)
+        .env("NPM_ID_TOKEN", ID_TOKEN)
+        .env("SIGSTORE_ID_TOKEN", ID_TOKEN)
+        .env("CARGO_REGISTRY_TOKEN", "cio-crates-io")
+        .assert()
+        .success();
+    let sightings = registry.token_sightings();
+    assert!(
+        sightings.contains("cargo publish CARGO_REGISTRY_TOKEN"),
+        "{sightings}"
+    );
+    for name in [
+        "CUTWATER_TEST_NPM_TOKEN",
+        "NPM_ID_TOKEN",
+        "SIGSTORE_ID_TOKEN",
+    ] {
+        assert!(!sightings.contains(name), "{sightings}");
+    }
+}
+
+/// A run that has failed before the check of the packages publishes
+/// nothing, so it packs nothing either.
+#[test]
+fn run_that_already_failed_packs_nothing() {
+    let (repo, _, _) = workspace_with(
+        "[npm]\ndiscover = true\n\n[[unit]]\nname = \"api\"\nassets = [\"out/*.tgz\"]\n",
+    );
+    repo.write(
+        "packages/api/package.json",
+        "{\n  \"name\": \"api\",\n  \"version\": \"1.4.3\",\n  \"dependencies\": {\"core\": \
+         \"^2.0.0\"},\n  \"scripts\": {\"prepack\": \"echo packed >> ../../packed\"}\n}\n",
+    );
+    let registry = Registry::new(&[("core", &["1.0.0"]), ("api", &["1.4.2"])]);
+    let mut gitlab = GitLab::new();
+    gitlab.no_tag("core-v2.0.0");
+    gitlab.no_tag("api-v1.4.3");
+    publish(&repo, &gitlab, &registry)
+        .assert()
+        .code(1)
+        .stderr(contains(
+            "the asset pattern `out/*.tgz` of unit `api` matches no file",
+        ));
+    assert!(!repo.path().join("packed").exists());
+}
+
+/// Every package is packed once, at the check before the publications, and
+/// a package whose archive holds another version than the release stops
+/// the run before anything is published.
+#[test]
+fn every_package_is_packed_and_checked_before_the_first_publication() {
+    let (repo, _, _) = workspace();
+    repo.write(
+        "packages/core/package.json",
+        "{\n  \"name\": \"core\",\n  \"version\": \"2.0.0\",\n  \"dependencies\": {},\n  \
+         \"scripts\": {\"prepack\": \"echo core >> ../../packed\"}\n}\n",
+    );
+    repo.write(
+        "packages/api/package.json",
+        "{\n  \"name\": \"api\",\n  \"version\": \"1.4.3\",\n  \"dependencies\": {\"core\": \
+         \"^2.0.0\"},\n  \"scripts\": {\"prepack\": \"npm pkg set version=9.9.9\"}\n}\n",
+    );
+    let registry = Registry::new(&[("core", &["1.0.0"]), ("api", &["1.4.2"])]);
+    let mut gitlab = GitLab::new();
+    gitlab.no_tag("core-v2.0.0");
+    gitlab.no_tag("api-v1.4.3");
+    let writes = gitlab.no_writes();
+    publish(&repo, &gitlab, &registry)
+        .assert()
+        .code(2)
+        .stderr(contains(
+            "api: the packed package.json has the version 9.9.9, but the release is 1.4.3",
+        ));
+    for mock in writes {
+        mock.assert();
+    }
+    // `core`, whose turn comes first, was packed and not published.
+    assert!(!registry.queries().contains("npm publish"));
+    assert_eq!(repo.read("packed"), "core\n");
+}

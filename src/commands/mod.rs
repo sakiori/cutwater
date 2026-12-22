@@ -18,8 +18,8 @@ use anyhow::{Context, Result};
 use semver::Version;
 
 use crate::adapter::{
-    AcceptsRequest, AdapterKind, Edge, InspectRequest, PackageProblem, UnitRef, UnitVersion,
-    VersionWrite,
+    AcceptsRequest, AdapterKind, Edge, InspectRequest, PackageProblem, Publishing, UnitRef,
+    UnitVersion, VersionWrite,
 };
 use crate::changeset::{self, Changeset};
 use crate::checks::{self, PlanInput, UnitInput};
@@ -143,6 +143,22 @@ impl Repository {
                 path: unit.path.clone(),
             })
             .collect()
+    }
+
+    /// What the configuration says of publishing one adapter's units.
+    pub fn publishing(&self, kind: AdapterKind) -> Publishing {
+        Publishing {
+            token_variable: match kind {
+                AdapterKind::Npm => self.config.npm.token_variable.clone(),
+                AdapterKind::Cargo | AdapterKind::Maven => None,
+            },
+            required_files: self
+                .units
+                .iter()
+                .filter(|unit| unit.adapter == kind && !unit.required_files.is_empty())
+                .map(|unit| (unit.name.clone(), unit.required_files.clone()))
+                .collect(),
+        }
     }
 
     /// The units' versions and the references to them, from every adapter

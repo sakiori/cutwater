@@ -9,39 +9,58 @@ merge-queue = ["sakiori-merge"]
 [cargo]
 discover = true
 
+# NPM_TOKEN exists only for a package's first publication; without it npm
+# publishes through trusted publishing, with the job's ID token.
+[npm]
+token-variable = "NPM_TOKEN"
+
 # The crate ships what its package holds and the CI/CD component, which the
 # release tag versions. Its release assets are the archives of the release
 # builds, their SHA256SUMS and its Sigstore bundle.
 [[unit]]
 name = "cutwater"
 shipped = ["/src/", "/Cargo.toml", "/Cargo.lock", "/LICENSE", "/README.md", "/templates/"]
-assets = ["dist/cutwater-*.tar.gz", "dist/SHA256SUMS", "dist/SHA256SUMS.sigstore.json"]
+assets = [
+  "dist/cutwater-{version}-x86_64-unknown-linux-musl.tar.gz",
+  "dist/cutwater-{version}-aarch64-unknown-linux-musl.tar.gz",
+  "dist/cutwater-{version}-x86_64-apple-darwin.tar.gz",
+  "dist/cutwater-{version}-aarch64-apple-darwin.tar.gz",
+  "dist/SHA256SUMS",
+  "dist/SHA256SUMS.sigstore.json",
+]
 
 # The npm package cutwater, which runs the executable of its platform package.
+# The pipeline stages LICENSE in every package, and in each platform package
+# the executable and its third-party notices (.gitlab/scripts/stage-npm.sh).
 [[unit]]
 name = "cutwater-npm"
 path = "npm/cutwater"
 adapter = "npm"
+required-files = ["LICENSE"]
 
 [[unit]]
 name = "@sakiori/cutwater-bin-darwin-arm64"
 path = "npm/cutwater-bin-darwin-arm64"
 adapter = "npm"
+required-files = ["cutwater", "LICENSE", "THIRD-PARTY-NOTICES.txt", "RUST-LIBRARY-COPYRIGHT.html"]
 
 [[unit]]
 name = "@sakiori/cutwater-bin-darwin-x64"
 path = "npm/cutwater-bin-darwin-x64"
 adapter = "npm"
+required-files = ["cutwater", "LICENSE", "THIRD-PARTY-NOTICES.txt", "RUST-LIBRARY-COPYRIGHT.html"]
 
 [[unit]]
 name = "@sakiori/cutwater-bin-linux-arm64"
 path = "npm/cutwater-bin-linux-arm64"
 adapter = "npm"
+required-files = ["cutwater", "LICENSE", "THIRD-PARTY-NOTICES.txt", "RUST-LIBRARY-COPYRIGHT.html"]
 
 [[unit]]
 name = "@sakiori/cutwater-bin-linux-x64"
 path = "npm/cutwater-bin-linux-x64"
 adapter = "npm"
+required-files = ["cutwater", "LICENSE", "THIRD-PARTY-NOTICES.txt", "RUST-LIBRARY-COPYRIGHT.html"]
 
 [[group]]
 name = "cutwater"

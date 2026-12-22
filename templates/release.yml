@@ -18,9 +18,11 @@ spec:
       default: []
       description: >-
         Commands `cutwater-goal` and `cutwater-publish` run after `setup` and before
-        the tool: registry credentials, such as Maven's settings, the workspace's
-        installation, which packing with lifecycle scripts needs, and files that CI
-        built for the packages.
+        the tool: registry credentials that the tool does not hand over itself,
+        such as Maven's settings, the workspace's installation, which packing with
+        lifecycle scripts needs, and files that CI built for the packages. The npm
+        token needs no command here: `npm.token-variable` in .cutwater/config.toml
+        names its variable.
     release-branch:
       default: cutwater/release
       regex: ^[^"\s]+$
@@ -75,9 +77,10 @@ spec:
       default: token
       options: [token, trusted-publishing]
       description: >-
-        How npm authenticates in `cutwater-publish`: `token`, from npm's
-        configuration or the environment, or `trusted-publishing`, with the job's
-        ID token for npm and, for provenance, for Sigstore.
+        How npm authenticates in `cutwater-publish`: `token`, from the variable
+        that `npm.token-variable` in .cutwater/config.toml names, or from npm's
+        own configuration without that setting, or `trusted-publishing`, with
+        the job's ID token for npm and, for provenance, for Sigstore.
     crates-io-auth:
       default: token
       options: [token, trusted-publishing]

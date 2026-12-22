@@ -922,3 +922,33 @@ fn maven_revision_that_is_no_snapshot_of_a_semantic_version() {
         ));
     }
 }
+
+/// A repository check, which runs a project's own code, receives none of
+/// the job's credentials for a registry: not the npm token in the variable
+/// the configuration names, and not the ID tokens that npm, Sigstore and
+/// crates.io exchange.
+#[test]
+fn repository_checks_receive_no_registry_credentials() {
+    let repo = Repo::with(
+        "[npm]\ndiscover = true\ntoken-variable = \"REGISTRY_TOKEN\"\n\n[[check]]\nname = \"environment\"\n\
+         command = [\"sh\", \"-c\", \"env | grep -E '^(REGISTRY_TOKEN|NPM_ID_TOKEN|SIGSTORE_ID_TOKEN|CRATES_IO_ID_TOKEN)=' && exit 1; echo clean\"]\n\
+         steps = [\"check\"]\n",
+        &[
+            (".cutwater/versions.toml", "[units]\napi = \"1.4.2\"\n"),
+            ("package.json", r#"{"name": "api", "version": "1.4.2"}"#),
+        ],
+    );
+    repo.git(&["checkout", "--quiet", "-b", "feature"]);
+    repo.write("README.md", "docs\n");
+    repo.write(".changeset/a.md", &changeset(&[("api", "patch")], "Fix."));
+    repo.commit("change api");
+    repo.cutwater()
+        .args(["check", "--base", "main"])
+        .env("REGISTRY_TOKEN", "npm_secret")
+        .env("NPM_ID_TOKEN", "npm-id")
+        .env("SIGSTORE_ID_TOKEN", "sigstore-id")
+        .env("CRATES_IO_ID_TOKEN", "crates-id")
+        .assert()
+        .success()
+        .stdout(contains("Repository check `environment`:\nclean\n"));
+}

@@ -40,7 +40,7 @@ pub struct Config {
     /// (`workspaces` in `package.json`) or a single `package.json`, at the
     /// repository root.
     #[serde(default)]
-    pub npm: AdapterSettings,
+    pub npm: NpmSettings,
     /// The Cargo adapter's settings. Its discovery finds the members of the
     /// workspace in the root `Cargo.toml`, or the single crate it declares,
     /// as `cargo metadata` reports them, so cargo must be on the `PATH`.
@@ -89,6 +89,17 @@ pub const DEFAULT_TOKEN_VARIABLE: &str = "CUTWATER_GITLAB_TOKEN";
 /// The variable of GitLab CI's job token, which `mr` cannot use: commits
 /// made with it start no pipelines.
 pub const JOB_TOKEN_VARIABLE: &str = "CI_JOB_TOKEN";
+
+/// The variables in which GitLab CI gives every job a credential of its
+/// own. One of them cannot hold the npm token: the variable that holds it
+/// is taken from every process but npm's, and the job's other tools use
+/// these.
+const GITLAB_TOKEN_VARIABLES: [&str; 4] = [
+    JOB_TOKEN_VARIABLE,
+    "CI_REGISTRY_PASSWORD",
+    "CI_DEPENDENCY_PROXY_PASSWORD",
+    "CI_DEPLOY_PASSWORD",
+];
 
 /// How `mr` and `publish` reach GitLab. The instance and the project are
 /// those of the pipeline, from `CI_SERVER_URL` and `CI_PROJECT_ID`.
@@ -190,6 +201,49 @@ pub struct AdapterSettings {
     pub tag: Option<String>,
 }
 
+/// How the npm adapter discovers units, how its units are tagged, and how
+/// npm authenticates when `publish` publishes them.
+#[derive(Debug, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct NpmSettings {
+    /// Whether the publishable packages are units. Private npm packages
+    /// never are.
+    #[serde(default)]
+    pub discover: bool,
+    /// Names of discovered packages that are not units.
+    #[serde(default)]
+    #[schemars(with = "Vec<String>")]
+    pub exclude: Vec<Spanned<String>>,
+    /// The template of the release tags of the npm units that set none of
+    /// their own, with the placeholders `{unit}` and `{version}`. Default:
+    /// `v{version}` when the repository has one unit, `{unit}-v{version}`
+    /// otherwise.
+    pub tag: Option<String>,
+    /// The environment variable that holds the token of the npm registry.
+    /// While it is set, npm receives, for its questions to the registry and
+    /// its publications, a temporary user configuration in place of
+    /// `~/.npmrc`, which names the variable as the token of the registry in
+    /// the package's `publishConfig.registry`; the file never holds the
+    /// token. For a package that names no registry it is npm's public
+    /// registry, and only where npm's own configuration sends the package
+    /// there too; otherwise `publish` stops and asks for
+    /// `publishConfig.registry`. No other process receives the variable, so
+    /// it is one of the project's own, never one GitLab sets for every job,
+    /// such as `CI_JOB_TOKEN`.
+    /// Where it is unset, `publish` publishes only with the job's ID token
+    /// for npm's trusted publishing, `NPM_ID_TOKEN`, and fails before it
+    /// publishes anything without one. Default: none, and npm authenticates
+    /// as its own configuration says.
+    pub token_variable: Option<String>,
+}
+
+/// What every adapter's settings say of discovery and tags.
+pub struct Discovery<'a> {
+    pub discover: bool,
+    pub exclude: &'a [Spanned<String>],
+    pub tag: Option<&'a str>,
+}
+
 /// A unit: what is versioned and released as one.
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
@@ -227,8 +281,15 @@ pub struct UnitSettings {
     /// Patterns of the release assets, relative to the repository root, in
     /// glob syntax: files that CI builds before `publish`, which uploads
     /// them to the project's generic package registry and links them from
-    /// the release. Every pattern must match a file.
+    /// the release. Every pattern must match a file. `{version}` stands for
+    /// the version the unit releases, so that a pattern can name one file.
     pub assets: Option<Vec<String>>,
+    /// Files the published package of an npm unit must hold, relative to
+    /// the package's root, with `/` separators and without patterns: files
+    /// that CI builds or stages before `publish`. `publish` looks for them
+    /// in the packed archives before it publishes anything, and fails with
+    /// the missing ones.
+    pub required_files: Option<Vec<String>>,
     /// The package name of the unit's release assets in the generic package
     /// registry, of letters, digits, `.`, `_`, `-` and `+`. Default: the
     /// unit's name with every other character replaced by `-`.
@@ -251,7 +312,10 @@ pub struct GroupSettings {
 }
 
 impl Config {
-    /// Reads the configuration of the repository at `root`.
+    /// Reads the configuration of the repository at `root`. From here on no
+    /// process this one starts receives the variable `npm.token-variable`
+    /// names, but the npm commands that use it: whoever reads the
+    /// configuration cannot leave that out.
     pub fn load(root: &Path) -> Result<Config> {
         let path = root.join(CONFIG_FILE);
         if !path.is_file() {
@@ -262,7 +326,11 @@ impl Config {
         }
         let text =
             std::fs::read_to_string(&path).with_context(|| format!("cannot read {CONFIG_FILE}"))?;
-        Self::parse(&text)
+        let config = Self::parse(&text)?;
+        if let Some(variable) = &config.npm.token_variable {
+            crate::adapter::keep_npm_token_to_npm(variable);
+        }
+        Ok(config)
     }
 
     /// Parses and checks the text of a configuration file.
@@ -284,14 +352,7 @@ impl Config {
             );
         }
         let variable = &config.gitlab.token_variable;
-        let valid_name = variable
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-            && variable
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '_');
-        if !valid_name {
+        if !is_variable_name(variable) {
             bail!(
                 "{CONFIG_FILE}: `gitlab.token-variable` is `{variable}`, which is not the name of \
                  an environment variable"
@@ -302,6 +363,26 @@ impl Config {
                 "{CONFIG_FILE}: `gitlab.token-variable` names {JOB_TOKEN_VARIABLE}, but commits \
                  made with the CI job token start no pipelines, so the release merge request \
                  would never be checked; name the variable of a bot's token"
+            );
+        }
+        if let Some(variable) = &config.npm.token_variable
+            && !is_variable_name(variable)
+        {
+            bail!(
+                "{CONFIG_FILE}: `npm.token-variable` is `{variable}`, which is not the name of an \
+                 environment variable; name the variable that holds the token, never the token"
+            );
+        }
+        if let Some(variable) = &config.npm.token_variable
+            && GITLAB_TOKEN_VARIABLES.contains(&variable.as_str())
+        {
+            bail!(
+                "{CONFIG_FILE}: `npm.token-variable` names {variable}, a variable GitLab sets \
+                 itself and the job's other tools read, while the variable named here reaches \
+                 npm's questions and publications alone: git, cargo, Maven and repository \
+                 checks would lose it. Give the publishing job a variable of the project's own \
+                 with its value, as `NPM_REGISTRY_TOKEN: ${variable}` under the job's \
+                 `variables`, and name that one"
             );
         }
         for (index, check) in config.checks.iter().enumerate() {
@@ -362,11 +443,22 @@ impl Config {
         Ok(config)
     }
 
-    pub fn discovery(&self, kind: AdapterKind) -> &AdapterSettings {
-        match kind {
-            AdapterKind::Npm => &self.npm,
+    pub fn discovery(&self, kind: AdapterKind) -> Discovery<'_> {
+        let settings = match kind {
+            AdapterKind::Npm => {
+                return Discovery {
+                    discover: self.npm.discover,
+                    exclude: &self.npm.exclude,
+                    tag: self.npm.tag.as_deref(),
+                };
+            }
             AdapterKind::Cargo => &self.cargo,
             AdapterKind::Maven => &self.maven,
+        };
+        Discovery {
+            discover: settings.discover,
+            exclude: &settings.exclude,
+            tag: settings.tag.as_deref(),
         }
     }
 
@@ -374,6 +466,15 @@ impl Config {
     pub fn line<T>(&self, value: &Spanned<T>) -> usize {
         self.lines.line(value.span().start)
     }
+}
+
+/// Whether `name` can name an environment variable: letters, digits and
+/// `_`, not starting with a digit.
+fn is_variable_name(name: &str) -> bool {
+    name.chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
 /// The JSON Schema of the configuration file, as the repository publishes it.
@@ -478,6 +579,47 @@ mod tests {
             message.contains("not the name of an environment variable"),
             "{message}"
         );
+    }
+
+    #[test]
+    fn npm_token_is_named_by_its_variable() {
+        let config = Config::parse("[npm]\ntoken-variable = \"NPM_TOKEN\"\n").unwrap();
+        assert_eq!(config.npm.token_variable.as_deref(), Some("NPM_TOKEN"));
+        assert_eq!(Config::parse("").unwrap().npm.token_variable, None);
+        // A token written where its variable's name belongs is refused.
+        let message = error("[npm]\ntoken-variable = \"npm_aB3-secret/value\"\n");
+        assert!(
+            message.contains("`npm.token-variable` is `npm_aB3-secret/value`")
+                && message.contains("never the token"),
+            "{message}"
+        );
+        let message = error("[cargo]\ntoken-variable = \"CARGO_TOKEN\"\n");
+        assert!(
+            message.contains("unknown field `token-variable`"),
+            "{message}"
+        );
+    }
+
+    /// A variable GitLab gives every job is no place for a token kept to
+    /// npm: naming it would take it from every other process of the job.
+    #[test]
+    fn gitlab_s_own_token_variables_are_refused_for_npm() {
+        for variable in [
+            "CI_JOB_TOKEN",
+            "CI_REGISTRY_PASSWORD",
+            "CI_DEPENDENCY_PROXY_PASSWORD",
+            "CI_DEPLOY_PASSWORD",
+        ] {
+            let message = error(&format!("[npm]\ntoken-variable = \"{variable}\"\n"));
+            assert!(
+                message.contains(&format!(
+                    "`npm.token-variable` names {variable}, a variable GitLab sets itself"
+                )) && message.contains(&format!("NPM_REGISTRY_TOKEN: ${variable}")),
+                "{message}"
+            );
+        }
+        let config = Config::parse("[npm]\ntoken-variable = \"CI_NPM_TOKEN\"\n").unwrap();
+        assert_eq!(config.npm.token_variable.as_deref(), Some("CI_NPM_TOKEN"));
     }
 
     #[test]

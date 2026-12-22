@@ -70,7 +70,7 @@ impl Output {
 fn location_variables() -> &'static [String] {
     static VARIABLES: OnceLock<Vec<String>> = OnceLock::new();
     VARIABLES.get_or_init(|| {
-        crate::adapter::without_id_token(&mut Command::new("git"))
+        crate::adapter::without_job_credentials(&mut Command::new("git"))
             .args(["rev-parse", "--local-env-vars"])
             .stdin(Stdio::null())
             .stderr(Stdio::null())
@@ -137,7 +137,7 @@ impl Git {
 
     fn command<S: AsRef<str>>(&self, args: &[S]) -> Command {
         let mut cmd = Command::new("git");
-        crate::adapter::without_id_token(&mut cmd);
+        crate::adapter::without_job_credentials(&mut cmd);
         if self.made {
             for variable in location_variables() {
                 cmd.env_remove(variable);

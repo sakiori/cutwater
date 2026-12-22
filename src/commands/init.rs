@@ -327,6 +327,7 @@ pub fn run(args: &InitArgs) -> Result<ExitCode> {
             root: root.clone(),
             units: repo.unit_refs(kind),
             queries,
+            publishing: repo.publishing(kind),
             released: Vec::new(),
             work: None,
         })?;

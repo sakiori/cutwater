@@ -1300,7 +1300,9 @@ fn metadata(root: &Path, manifest: &Path, cargo: Option<&Path>) -> Result<Metada
     for (key, value) in PLAIN_OUTPUT {
         command.env(key, value);
     }
-    command.env_remove(super::CRATES_IO_ID_TOKEN);
+    for name in super::job_credentials() {
+        command.env_remove(name);
+    }
     if let Some(cargo) = cargo {
         command.cargo_path(cargo);
     }

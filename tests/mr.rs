@@ -16,8 +16,13 @@ const RELEASE_BRANCH: &str = "/api/v4/projects/7/repository/branches/cutwater%2F
 /// A single npm package `api` at 1.4.2 with a pending minor changeset,
 /// committed on `main`.
 fn package() -> Repo {
+    package_with("[npm]\ndiscover = true\n\n[gitlab]\nmerge-queue = [\"merge-bot\"]\n")
+}
+
+/// [`package`] with `config` as the configuration.
+fn package_with(config: &str) -> Repo {
     Repo::with(
-        "[npm]\ndiscover = true\n\n[gitlab]\nmerge-queue = [\"merge-bot\"]\n",
+        config,
         &[
             (".cutwater/versions.toml", "[units]\napi = \"1.4.2\"\n"),
             (
@@ -833,6 +838,60 @@ fn dry_run_writes_nothing() {
         .stdout(contains(
             "Would create the release merge request `Release`.",
         ));
+}
+
+/// The variable `npm.token-variable` names reaches no git that `mr` starts
+/// once it has read the configuration: neither the fetch nor the checkout
+/// of the scratch working tree, whose hooks and filters would read it.
+/// Only the git that finds the repository, and with it the configuration,
+/// runs before.
+#[test]
+fn git_receives_no_npm_token_once_the_configuration_is_read() {
+    let repo = package_with("[npm]\ndiscover = true\ntoken-variable = \"REGISTRY_TOKEN\"\n");
+    let tip = repo.git(&["rev-parse", "HEAD"]);
+    let mut gitlab = GitLab::new("ff");
+    gitlab.tip(&tip);
+    gitlab.merge_requests("[]");
+    gitlab.no_release_branch();
+    // A stand-in git, first on the PATH, that logs each call, and each call
+    // that receives the variable, and then runs git.
+    let stand_in = tempfile::tempdir().unwrap();
+    let calls = stand_in.path().join("calls");
+    let sightings = stand_in.path().join("sightings");
+    let script = stand_in.path().join("git");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\necho \"git $*\" >> '{calls}'\n\
+             if [ -n \"${{REGISTRY_TOKEN+set}}\" ]; then echo \"git $*\" >> '{sightings}'; fi\n\
+             exec '{git}' \"$@\"\n",
+            calls = calls.display(),
+            sightings = sightings.display(),
+            git = which::which("git").unwrap().display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let mut path = vec![stand_in.path().to_path_buf()];
+    path.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
+
+    mr(&repo, &gitlab)
+        .arg("--dry-run")
+        .env("PATH", std::env::join_paths(path).unwrap())
+        .env("REGISTRY_TOKEN", "npm_a-registry-token-value")
+        .assert()
+        .success()
+        .stdout(contains(
+            "Would create the release merge request `Release`.",
+        ));
+
+    let calls = std::fs::read_to_string(&calls).unwrap();
+    assert!(calls.contains(" worktree add "), "{calls}");
+    let sightings = std::fs::read_to_string(&sightings).unwrap_or_default();
+    for call in sightings.lines() {
+        assert!(call.ends_with(" rev-parse --show-toplevel"), "{sightings}");
+    }
+    assert_eq!(sightings.lines().count(), 1, "{sightings}");
 }
 
 #[test]

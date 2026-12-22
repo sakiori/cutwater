@@ -21,12 +21,23 @@ pub struct Asset {
     pub sha256: String,
 }
 
+/// The placeholder of an asset pattern for the version the unit releases.
+const VERSION: &str = "{version}";
+
+/// `pattern` with `version` in place of `{version}`. A version holds no
+/// character that a glob reads as anything but itself.
+pub fn for_version(pattern: &str, version: &str) -> String {
+    pattern.replace(VERSION, version)
+}
+
 /// The files of the repository at `root` that the unit's asset patterns
-/// match. Every pattern must match a file, every file must have a name the
-/// generic package registry accepts, and no two files may share a name.
-pub fn resolve(root: &Path, unit: &Unit) -> Result<Vec<Asset>> {
+/// match for the release of `version`. Every pattern must match a file,
+/// every file must have a name the generic package registry accepts, and no
+/// two files may share a name.
+pub fn resolve(root: &Path, unit: &Unit, version: &str) -> Result<Vec<Asset>> {
     let mut assets: Vec<Asset> = Vec::new();
-    for pattern in &unit.assets {
+    for written in &unit.assets {
+        let pattern = &for_version(written, version);
         let matcher = GlobBuilder::new(pattern)
             .literal_separator(true)
             .build()
@@ -85,9 +96,14 @@ pub fn resolve(root: &Path, unit: &Unit) -> Result<Vec<Asset>> {
             }
         }
         if !matched {
+            let named = if written == pattern {
+                String::new()
+            } else {
+                format!(", `{pattern}` for this release,")
+            };
             bail!(
-                "the asset pattern `{pattern}` of unit `{}` matches no file; build the release \
-                 assets before `publish`",
+                "the asset pattern `{written}`{named} of unit `{}` matches no file; build the \
+                 release assets before `publish`",
                 unit.name
             );
         }
@@ -143,6 +159,20 @@ mod tests {
         assert_eq!(literal_prefix("target/dist/**/*.zip"), "target/dist");
         assert_eq!(literal_prefix("*.zip"), "");
         assert_eq!(literal_prefix("out/{a,b}/x.zip"), "out");
+    }
+
+    #[test]
+    fn version_in_a_pattern() {
+        assert_eq!(
+            for_version("dist/cli-{version}-*.tar.gz", "1.2.0-rc.1+build.5"),
+            "dist/cli-1.2.0-rc.1+build.5-*.tar.gz"
+        );
+        assert_eq!(for_version("dist/*", "1.2.0"), "dist/*");
+        // The version's directory is where the files are looked for.
+        assert_eq!(
+            literal_prefix(&for_version("out/{version}/cli.zip", "1.2.0")),
+            "out/1.2.0"
+        );
     }
 
     #[test]

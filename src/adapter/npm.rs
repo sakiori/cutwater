@@ -14,9 +14,10 @@ use super::walk::{PNPM_MANIFESTS, npm_dirs, pnpm_dirs};
 use super::{
     AcceptsRequest, Adapter, AdapterError, Adoption, DiscoverRequest, DiscoveredUnit, Discovery,
     Edge, EdgeKind, FileWrite, InspectRequest, Inspection, Location, LockfileRequest, Lockfiles,
-    PackageProblem, PrepareRequest, Prepared, Publication, Publications, PublishOutcome,
-    PublishRequest, Published, PublishedRequest, Tools, ToolsRequest, UnitRef, UnitVersion,
-    WriteRequest, Writes, id_token_expiry, join, nearest_lockfiles, publication, run_tool,
+    NPM_ID_TOKEN, PackageProblem, PrepareRequest, Prepared, Publication, Publications,
+    PublishCheckRequest, PublishOutcome, PublishRequest, Published, PublishedRequest, Publishing,
+    SIGSTORE_ID_TOKEN, Tools, ToolsRequest, UnitRef, UnitVersion, WriteRequest, Writes,
+    id_token_expiry, join, nearest_lockfiles, publication, run_tool, run_tool_with,
 };
 
 pub struct Npm;
@@ -296,22 +297,39 @@ impl Adapter for Npm {
 
     fn published(&self, request: &PublishedRequest) -> Result<Publications, AdapterError> {
         let root = &request.root;
+        let token = Token::named(&request.publishing);
         let mut units = Vec::new();
         for query in &request.queries {
             let target = Target::of(root, &query.unit)?;
+            let registry = target.describe();
+            let unanswered = |problem: String| Publication {
+                problem: Some(problem),
+                ..publication(&query.unit.name, &query.version, target.describe(), &[])
+            };
+            // A registry the token cannot be bound to is a mistake of the
+            // configuration, not a registry that did not answer.
+            let credentials = Credentials::of(token.as_ref(), root, &target)
+                .map_err(|problem| AdapterError::new(&target.file, problem))?;
             let mut command = std::process::Command::new("npm");
             command
                 .args(["view", &target.name, "versions", "--json"])
                 .args(target.registry_args())
+                .args(credentials.args())
                 .current_dir(root);
-            let output = run_tool(&mut command, "npm", &target.file, "asking the registry")?;
-            let registry = target.describe();
+            let output = run_tool_with(
+                &mut command,
+                "npm",
+                &target.file,
+                "asking the registry",
+                &credentials.variables(&[]),
+            )?;
             units.push(match npm_versions(&output) {
                 Ok(versions) => publication(&query.unit.name, &query.version, registry, &versions),
-                Err(problem) => Publication {
-                    problem: Some(format!("`npm view {} versions`: {problem}", target.name)),
-                    ..publication(&query.unit.name, &query.version, registry, &[])
-                },
+                Err(problem) => unanswered(format!(
+                    "`npm view {} versions`: {}",
+                    target.name,
+                    credentials.redact(&problem)
+                )),
             });
         }
         Ok(Publications { units })
@@ -343,15 +361,16 @@ impl Adapter for Npm {
                 units: vec![package.unit.name.clone()],
                 message,
             };
-            let packed = match pack(root, &package.unit, tool)? {
+            let packed = match pack(root, &package.unit, tool, None)? {
                 Ok(packed) => packed,
                 Err(message) => {
                     problems.push(problem(message));
                     continue;
                 }
             };
-            let packed = packed_manifest(&packed.archive)
-                .map_err(|message| AdapterError::new(&file, message))?;
+            let packed = read_packed(&packed.archive)
+                .map_err(|message| AdapterError::new(&file, message))?
+                .manifest;
             problems.extend(
                 check_packed(&packed, &package.version, &units_by_package, &released)
                     .into_iter()
@@ -369,14 +388,119 @@ impl Adapter for Npm {
         Ok(Tools { tools })
     }
 
-    /// Packs the package as `prepare` does, with the workspace's package
-    /// manager, and publishes the archive with `npm publish`, which handles
-    /// tokens, trusted publishing and provenance as the environment
-    /// configures them. The distribution tag follows [`dist_tag`].
+    /// Fails where the configuration names a token variable that is not
+    /// set and the job has no ID token for npm's trusted publishing either.
+    /// Then, where the run still publishes, packs every package with the
+    /// workspace's package manager, as `prepare` does, and fails where an
+    /// archive holds another version than the release or lacks a file its
+    /// unit requires. The archives stay in the run's directory, and
+    /// `publish` publishes them: what was checked is what is published.
+    fn check_publishing(&self, request: &PublishCheckRequest) -> Result<Prepared, AdapterError> {
+        let root = &request.root;
+        let mut problems = Vec::new();
+        if request.packages.is_empty() {
+            return Ok(Prepared { problems });
+        }
+        if let Some(variable) = &request.publishing.token_variable {
+            match (set(variable), set(NPM_ID_TOKEN)) {
+                (None, None) => problems.push(PackageProblem {
+                    units: request
+                        .packages
+                        .iter()
+                        .map(|package| package.unit.name.clone())
+                        .collect(),
+                    message: format!(
+                        "`npm.token-variable` names {variable}, which is not set in this job, \
+                         and the job has no ID token {NPM_ID_TOKEN} for npm's trusted publishing \
+                         either, so npm would publish without credentials; give the job \
+                         {variable}"
+                    ),
+                }),
+                // npm says which of the two it used only in its verbose
+                // log.
+                (Some(_), Some(_)) => say(&format!(
+                    "warning: the job holds both {variable} and {NPM_ID_TOKEN}: npm tries trusted \
+                     publishing first and publishes with the token in {variable} where the \
+                     registry trusts this pipeline for no such package, without saying which it \
+                     used; delete {variable} once every package has its trusted publisher"
+                )),
+                _ => {}
+            }
+        }
+        if !request.packing {
+            return Ok(Prepared { problems });
+        }
+        let tool = package_manager(root);
+        for package in &request.packages {
+            let unit = &package.unit;
+            let file = join(&unit.path, "package.json");
+            let mut problem = |message: String| {
+                problems.push(PackageProblem {
+                    units: vec![unit.name.clone()],
+                    message,
+                });
+            };
+            let dir = kept_archive_dir(&request.work, unit);
+            let packed = match pack(root, unit, tool, Some(&dir))? {
+                Ok(packed) => packed,
+                Err(message) => {
+                    problem(message);
+                    continue;
+                }
+            };
+            let packed = read_packed(&packed.archive)
+                .map_err(|message| AdapterError::new(&file, message))?;
+            let packed_version = packed.manifest.get("version").and_then(Value::as_str);
+            if packed_version != Some(package.version.as_str()) {
+                problem(format!(
+                    "the packed package.json has the version {}, but the release is {}",
+                    packed_version.unwrap_or("(none)"),
+                    package.version
+                ));
+            }
+            let missing: Vec<&String> = request
+                .publishing
+                .required_files
+                .get(&unit.name)
+                .into_iter()
+                .flatten()
+                .filter(|file| !packed.files.contains(file.as_str()))
+                .collect();
+            if !missing.is_empty() {
+                let them = if missing.len() == 1 { "it" } else { "them" };
+                problem(format!(
+                    "the packed archive lacks {}, which `required-files` names; build or stage \
+                     {them} before `publish`, and see that the package's `files` and \
+                     `.npmignore` let npm pack {them}",
+                    missing
+                        .iter()
+                        .map(|file| format!("`{file}`"))
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                ));
+            }
+        }
+        Ok(Prepared { problems })
+    }
+
+    /// Publishes, with `npm publish`, the archive that `check_publishing`
+    /// packed and checked, and nothing else: without that archive it fails.
+    /// Where the configuration names a token variable that is set, npm
+    /// takes the registry's token from it; otherwise npm handles tokens as
+    /// the environment configures them. Trusted publishing and provenance
+    /// are npm's either way, and only this command receives the job's ID
+    /// tokens for them. The distribution tag follows [`dist_tag`].
     fn publish(&self, request: &PublishRequest) -> Result<Published, AdapterError> {
         let root = &request.root;
         let unit = &request.package.unit;
         let target = Target::of(root, unit)?;
+        let archive = kept_archive(&kept_archive_dir(&request.work, unit)).ok_or_else(|| {
+            AdapterError::new(
+                &target.file,
+                "the check before the publications left no archive of the package in the run's \
+                 directory, and a package is published only as the archive that was checked",
+            )
+        })?;
         let published = |outcome: PublishOutcome, dist_tag: Option<String>| Published {
             unit: unit.name.clone(),
             registry: target.describe(),
@@ -384,6 +508,9 @@ impl Adapter for Npm {
             dist_tag,
         };
         let failed = |message: String| published(PublishOutcome::Failed { message }, None);
+        let token = Token::named(&request.publishing);
+        let credentials = Credentials::of(token.as_ref(), root, &target)
+            .map_err(|problem| AdapterError::new(&target.file, problem))?;
         let version = match semver::Version::parse(&request.package.version) {
             Ok(version) => version,
             Err(err) => {
@@ -398,14 +525,22 @@ impl Adapter for Npm {
             command
                 .args(["view", &target.name, "dist-tags", "--json"])
                 .args(target.registry_args())
+                .args(credentials.args())
                 .current_dir(root);
-            let output = run_tool(&mut command, "npm", &target.file, "asking the registry")?;
+            let output = run_tool_with(
+                &mut command,
+                "npm",
+                &target.file,
+                "asking the registry",
+                &credentials.variables(&[]),
+            )?;
             match npm_latest(&output) {
                 Ok(latest) => latest,
                 Err(problem) => {
                     return Ok(failed(format!(
-                        "`npm view {} dist-tags`: {problem}",
-                        target.name
+                        "`npm view {} dist-tags`: {}",
+                        target.name,
+                        credentials.redact(&problem)
                     )));
                 }
             }
@@ -416,34 +551,25 @@ impl Adapter for Npm {
             Ok(tag) => tag,
             Err(problem) => return Ok(failed(problem)),
         };
-        let packed = match pack(root, unit, package_manager(root))? {
-            Ok(packed) => packed,
-            Err(message) => return Ok(failed(message)),
-        };
-        let manifest = match packed_manifest(&packed.archive) {
-            Ok(manifest) => manifest,
-            Err(message) => return Ok(failed(message)),
-        };
-        let packed_version = manifest.get("version").and_then(Value::as_str);
-        if packed_version != Some(request.package.version.as_str()) {
-            return Ok(failed(format!(
-                "the packed package.json has the version {}, but the release is {}",
-                packed_version.unwrap_or("(none)"),
-                request.package.version
-            )));
-        }
         let mut command = std::process::Command::new("npm");
         command
             .arg("publish")
-            .arg(&packed.archive)
+            .arg(&archive)
             .args(["--tag", &dist_tag])
             .args(target.registry_args())
+            .args(credentials.args())
             .current_dir(root);
-        let output = run_tool(&mut command, "npm", &target.file, "publishing it")?;
+        let output = run_tool_with(
+            &mut command,
+            "npm",
+            &target.file,
+            "publishing it",
+            &credentials.variables(&[NPM_ID_TOKEN, SIGSTORE_ID_TOKEN]),
+        )?;
         let outcome = if output.status.success() {
             PublishOutcome::Published
         } else {
-            let message = super::tool_message(&output);
+            let message = credentials.redact(&super::tool_message(&output));
             if already_published(&message) {
                 PublishOutcome::AlreadyPresent { message }
             } else {
@@ -451,7 +577,7 @@ impl Adapter for Npm {
                 // publishes each package, and signs the provenance with
                 // SIGSTORE_ID_TOKEN; with an expired one npm reports only
                 // that it lacks authentication.
-                let expiry = ["NPM_ID_TOKEN", "SIGSTORE_ID_TOKEN"]
+                let expiry = [NPM_ID_TOKEN, SIGSTORE_ID_TOKEN]
                     .into_iter()
                     .find_map(id_token_expiry)
                     .map(|expiry| format!("{expiry}; "))
@@ -463,6 +589,290 @@ impl Adapter for Npm {
         };
         Ok(published(outcome, Some(dist_tag)))
     }
+}
+
+/// npm's public registry, where npm publishes a package that names none.
+const DEFAULT_REGISTRY: &str = "https://registry.npmjs.org/";
+
+/// Writes a line to standard error, which may be closed.
+fn say(line: &str) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr(), "{line}");
+}
+
+/// The value of the environment variable `name`; `None` for one that is
+/// unset or empty, as GitLab leaves a variable it does not give the job.
+fn set(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|value| !value.is_empty())
+}
+
+/// The registry token the configuration names by its variable, while the
+/// variable is set. Its value stays in this process: it reaches npm only
+/// through the environment npm inherits, and nothing this adapter writes.
+struct Token {
+    variable: String,
+    value: String,
+}
+
+impl Token {
+    fn named(publishing: &Publishing) -> Option<Token> {
+        let variable = publishing.token_variable.as_ref()?;
+        Some(Token {
+            value: set(variable)?,
+            variable: variable.clone(),
+        })
+    }
+}
+
+/// npm's user configuration for one command, which names the token's
+/// variable for the target's registry. The file exists from before the
+/// command until this value is dropped, on every way out.
+struct Credentials<'t> {
+    token: Option<&'t Token>,
+    file: Option<tempfile::NamedTempFile>,
+}
+
+impl<'t> Credentials<'t> {
+    /// Without a token, npm reads the configuration of its environment.
+    /// With one, the token is bound to the registry the package names, or,
+    /// for a package that names none, to npm's public registry, and then
+    /// only where npm's own configuration sends the package there as well:
+    /// the file takes the place of `~/.npmrc`, so a registry that only
+    /// that file names would otherwise be left for the public one, with
+    /// this token. Every failure is a mistake of the configuration.
+    fn of(
+        token: Option<&'t Token>,
+        root: &Path,
+        target: &Target,
+    ) -> Result<Credentials<'t>, String> {
+        let Some(token) = token else {
+            return Ok(Credentials {
+                token: None,
+                file: None,
+            });
+        };
+        let registry = match &target.registry {
+            Some(registry) => registry.as_str(),
+            None => {
+                let found = registry_in_effect(root, target)?;
+                if found.is_empty() {
+                    return Err(format!(
+                        "`npm.token-variable` names {}, and the package names no registry, but \
+                         npm's configuration sets `registry` to nothing, so npm has no registry \
+                         to send it to: give `registry` a URL or remove it where npm's \
+                         configuration sets it, such as the project's `.npmrc`, or set \
+                         `publishConfig.registry` in {}",
+                        token.variable, target.file
+                    ));
+                }
+                if with_slash(&found) != DEFAULT_REGISTRY {
+                    // A URL npm's configuration holds may carry
+                    // credentials, and is repeated only when it has none.
+                    let named = match credentials_key(&found) {
+                        Ok(_) => format!("`{found}`"),
+                        Err(_) => "a registry of its own".to_string(),
+                    };
+                    return Err(format!(
+                        "`npm.token-variable` names {}, and the package names no registry, but \
+                         npm's configuration sends it to {named}, not to {DEFAULT_REGISTRY}. \
+                         With the variable set, npm no longer reads `~/.npmrc`, so the registry \
+                         belongs in the package: set `publishConfig.registry` in {}",
+                        token.variable, target.file
+                    ));
+                }
+                DEFAULT_REGISTRY
+            }
+        };
+        let key = credentials_key(registry).map_err(|problem| {
+            format!(
+                "`npm.token-variable` names {} for the registry of {}, but {problem}",
+                token.variable, target.file
+            )
+        })?;
+        let cannot_write =
+            |err: std::io::Error| format!("cannot write npm's temporary user configuration: {err}");
+        // Readable by this user alone, and removed when dropped. npm
+        // replaces `${NAME}` with the variable's value as it reads the file.
+        let mut file = tempfile::Builder::new()
+            .prefix("cutwater-npmrc-")
+            .tempfile()
+            .map_err(cannot_write)?;
+        std::io::Write::write_all(
+            &mut file,
+            format!("{key}:_authToken=${{{}}}\n", token.variable).as_bytes(),
+        )
+        .map_err(cannot_write)?;
+        std::io::Write::flush(&mut file).map_err(cannot_write)?;
+        Ok(Credentials {
+            token: Some(token),
+            file: Some(file),
+        })
+    }
+
+    /// The option that makes npm read the file in place of `~/.npmrc`: an
+    /// option outranks a `userconfig` of npm's environment.
+    fn args(&self) -> Vec<std::ffi::OsString> {
+        self.file
+            .iter()
+            .map(|file| {
+                let mut arg = std::ffi::OsString::from("--userconfig=");
+                arg.push(file.path());
+                arg
+            })
+            .collect()
+    }
+
+    /// The variables of the job's credentials that the command receives:
+    /// the token's, and `more`.
+    fn variables<'a>(&'a self, more: &[&'a str]) -> Vec<&'a str> {
+        let mut variables: Vec<&str> = self
+            .token
+            .iter()
+            .map(|token| token.variable.as_str())
+            .collect();
+        variables.extend(more);
+        variables
+    }
+
+    /// `text`, which npm or the registry wrote, without the token's value,
+    /// should either have repeated it. A value shorter than any registry's
+    /// token is left: replacing it would take a message apart.
+    fn redact(&self, text: &str) -> String {
+        match self.token {
+            Some(token) if token.value.len() >= SHORTEST_TOKEN => {
+                text.replace(&token.value, &format!("(the value of {})", token.variable))
+            }
+            _ => text.to_string(),
+        }
+    }
+}
+
+/// The length below which a value is no registry's token.
+const SHORTEST_TOKEN: usize = 8;
+
+/// `url` ending in `/`.
+fn with_slash(url: &str) -> String {
+    format!("{}/", url.trim_end_matches('/'))
+}
+
+/// The registry npm's own configuration, without the temporary user
+/// configuration, sends the package of `target` to from the repository's
+/// root, where its questions and publications run: its scope's registry,
+/// or the `registry` setting, which is empty where the configuration sets it
+/// to nothing. npm is asked once for each scope of a run.
+fn registry_in_effect(root: &Path, target: &Target) -> Result<String, String> {
+    /// The answers by the repository's root and the scope's setting.
+    type Answers = BTreeMap<(PathBuf, Option<String>), Result<String, String>>;
+    static ASKED: std::sync::Mutex<Answers> = std::sync::Mutex::new(BTreeMap::new());
+    let get = |key: &str| -> Result<Option<String>, String> {
+        let mut command = std::process::Command::new("npm");
+        // Inside a workspace npm refuses the command without the option.
+        command
+            .args(["config", "get", key, "--no-workspaces"])
+            .current_dir(root);
+        let output = run_tool(
+            &mut command,
+            "npm",
+            &target.file,
+            "reading npm's configuration",
+        )
+        .map_err(|err| err.message)?;
+        if !output.status.success() {
+            return Err(format!(
+                "`npm config get {key}` failed: {}",
+                super::tool_message(&output)
+            ));
+        }
+        // npm answers `undefined` for a setting that is not set, and
+        // nothing for one that is set to nothing.
+        let value = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        Ok((value != "undefined").then_some(value))
+    };
+    let scope = target
+        .name
+        .split_once('/')
+        .filter(|_| target.name.starts_with('@'))
+        .map(|(scope, _)| format!("{scope}:registry"));
+    let mut asked = ASKED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let asked_for = (root.to_path_buf(), scope.clone());
+    if let Some(answer) = asked.get(&asked_for) {
+        return answer.clone();
+    }
+    let answer = (|| {
+        // npm passes over a scope's registry that is set to nothing.
+        if let Some(key) = &scope
+            && let Some(registry) = get(key)?.filter(|registry| !registry.is_empty())
+        {
+            return Ok(registry);
+        }
+        Ok(get("registry")?.unwrap_or_else(|| DEFAULT_REGISTRY.to_string()))
+    })();
+    asked.insert(asked_for, answer.clone());
+    answer
+}
+
+/// The key under which npm's configuration holds the credentials of the
+/// registry at `registry`, as npm derives it: the URL without its scheme,
+/// up to the last `/` of its path.
+fn credentials_key(registry: &str) -> Result<String, String> {
+    // A URL that is refused may hold credentials, and is not repeated.
+    let url = reqwest::Url::parse(registry)
+        .map_err(|err| format!("`publishConfig.registry` is not a URL: {err}"))?;
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(
+            "`publishConfig.registry` holds credentials of its own; name the registry alone"
+                .to_string(),
+        );
+    }
+    let named = format!("`publishConfig.registry`, `{registry}`,");
+    let loopback = url.host_str().is_some_and(|host| {
+        host == "localhost"
+            || host
+                .trim_matches(['[', ']'])
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|address| address.is_loopback())
+    });
+    match url.scheme() {
+        "https" => {}
+        "http" if loopback => {}
+        "http" => {
+            return Err(format!(
+                "{named} is an http URL, which would carry the token unencrypted; only a \
+                 registry on this machine may be reached over http"
+            ));
+        }
+        _ => return Err(format!("{named} is not an http or https URL")),
+    }
+    if url.query().is_some() || url.fragment().is_some() {
+        return Err(format!("{named} has a query or a fragment"));
+    }
+    let Some(host) = url.host_str() else {
+        return Err(format!("{named} names no host"));
+    };
+    let port = url
+        .port()
+        .map(|port| format!(":{port}"))
+        .unwrap_or_default();
+    let path = url.path();
+    let dir = &path[..path.rfind('/').map_or(0, |at| at + 1)];
+    let key = format!("//{host}{port}{dir}");
+    // The key is the start of a line of an ini file, which ends a key at
+    // `=`, a comment's sign or a space; `$` would start a replacement.
+    let plain = |c: char| {
+        c.is_ascii_alphanumeric()
+            || matches!(
+                c,
+                '/' | '.' | '-' | '_' | '~' | '%' | ':' | '@' | '+' | '[' | ']'
+            )
+    };
+    if !key.chars().all(plain) {
+        return Err(format!(
+            "{named} has a path that npm's configuration cannot name"
+        ));
+    }
+    Ok(key)
 }
 
 /// A package's name and the registry its `publishConfig` names, which
@@ -588,27 +998,82 @@ fn package_manager(root: &Path) -> &'static str {
     }
 }
 
-/// A package packed into a temporary directory, removed with it.
+/// A packed package: in a temporary directory of its own, removed with
+/// it, or in the run's directory.
 struct Packed {
     archive: PathBuf,
-    _dir: tempfile::TempDir,
+    _dir: Option<tempfile::TempDir>,
+}
+
+/// Where in the run's directory `work` the archive of `unit` is kept
+/// between the check before the publications and its own publication: a
+/// directory named after the unit, with every character that could make one
+/// unit's directory lie in another's written as its code.
+fn kept_archive_dir(work: &Path, unit: &UnitRef) -> PathBuf {
+    let name: String = unit
+        .name
+        .bytes()
+        .map(|byte| match byte {
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' => char::from(byte).to_string(),
+            byte => format!("%{byte:02x}"),
+        })
+        .collect();
+    work.join("npm-packed").join(name)
+}
+
+/// The archive that the check before the publications kept in `dir`.
+fn kept_archive(dir: &Path) -> Option<PathBuf> {
+    let mut archives = archives_in(dir).ok()?;
+    let archive = archives.pop()?;
+    archives.is_empty().then_some(archive)
+}
+
+/// The packed archives in `dir`.
+fn archives_in(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
+    Ok(std::fs::read_dir(dir)?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|extension| extension == "tgz"))
+        .collect())
 }
 
 /// Packs a unit with the workspace's package manager `tool`, running the
-/// lifecycle scripts packing runs; the tool's failure in its words.
-fn pack(root: &Path, unit: &UnitRef, tool: &str) -> Result<Result<Packed, String>, AdapterError> {
+/// lifecycle scripts packing runs, into `keep`, or into a temporary
+/// directory without one; the tool's failure in its words. Packing asks no
+/// registry, and the tool, with the lifecycle scripts it runs, receives none
+/// of the job's credentials for one.
+fn pack(
+    root: &Path,
+    unit: &UnitRef,
+    tool: &str,
+    keep: Option<&Path>,
+) -> Result<Result<Packed, String>, AdapterError> {
     let file = join(&unit.path, "package.json");
-    let dir = tempfile::tempdir().map_err(|err| {
+    let no_dir = |err: std::io::Error| {
         AdapterError::new(
             &file,
             format!("cannot create a directory to pack into: {err}"),
         )
-    })?;
+    };
+    let (dir, temporary) = match keep {
+        Some(dir) => {
+            // An archive of an earlier attempt is not this one's.
+            if dir.exists() {
+                std::fs::remove_dir_all(dir).map_err(no_dir)?;
+            }
+            std::fs::create_dir_all(dir).map_err(no_dir)?;
+            (dir.to_path_buf(), None)
+        }
+        None => {
+            let dir = tempfile::tempdir().map_err(no_dir)?;
+            (dir.path().to_path_buf(), Some(dir))
+        }
+    };
     let mut command = std::process::Command::new(tool);
     command
         .arg("pack")
         .arg("--pack-destination")
-        .arg(dir.path())
+        .arg(&dir)
         .current_dir(root.join(&unit.path));
     let output = run_tool(&mut command, tool, &file, "packing it")?;
     if !output.status.success() {
@@ -617,14 +1082,9 @@ fn pack(root: &Path, unit: &UnitRef, tool: &str) -> Result<Result<Packed, String
             super::tool_message(&output)
         )));
     }
-    let entries = std::fs::read_dir(dir.path()).map_err(|err| {
+    let archives = archives_in(&dir).map_err(|err| {
         AdapterError::new(&file, format!("cannot list the packed archive: {err}"))
     })?;
-    let archives: Vec<PathBuf> = entries
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .filter(|path| path.extension().is_some_and(|extension| extension == "tgz"))
-        .collect();
     let [archive] = archives.as_slice() else {
         return Ok(Err(format!(
             "packing it left {} archives instead of one",
@@ -633,25 +1093,52 @@ fn pack(root: &Path, unit: &UnitRef, tool: &str) -> Result<Result<Packed, String
     };
     Ok(Ok(Packed {
         archive: archive.clone(),
-        _dir: dir,
+        _dir: temporary,
     }))
 }
 
-/// The `package.json` of a packed archive.
-fn packed_manifest(archive: &Path) -> Result<Value, String> {
+/// What a packed archive holds: its `package.json`, and the paths of its
+/// files below the package's root, with `/` separators.
+struct PackedContent {
+    manifest: Value,
+    files: BTreeSet<String>,
+}
+
+/// Reads a packed archive, once.
+fn read_packed(archive: &Path) -> Result<PackedContent, String> {
     let unreadable = |err: std::io::Error| format!("cannot read the packed archive: {err}");
     let file = std::fs::File::open(archive).map_err(unreadable)?;
     let mut tarball = tar::Archive::new(flate2::read::GzDecoder::new(file));
+    let mut manifest = None;
+    let mut files = BTreeSet::new();
     for entry in tarball.entries().map_err(unreadable)? {
         let mut entry = entry.map_err(unreadable)?;
-        if entry.path().map_err(unreadable)?.as_os_str() == "package/package.json" {
+        if !entry.header().entry_type().is_file() {
+            continue;
+        }
+        // npm packs a package's files under `package/`.
+        let Ok(path) = entry
+            .path()
+            .map_err(unreadable)?
+            .strip_prefix("package")
+            .map(|path| path.to_string_lossy().replace('\\', "/"))
+        else {
+            continue;
+        };
+        if path == "package.json" {
             let mut text = String::new();
             std::io::Read::read_to_string(&mut entry, &mut text).map_err(unreadable)?;
-            return serde_json::from_str(&text)
-                .map_err(|err| format!("the packed package.json is not JSON: {err}"));
+            manifest = Some(
+                serde_json::from_str(&text)
+                    .map_err(|err| format!("the packed package.json is not JSON: {err}"))?,
+            );
         }
+        files.insert(path);
     }
-    Err("the packed archive holds no package/package.json".to_string())
+    Ok(PackedContent {
+        manifest: manifest.ok_or("the packed archive holds no package/package.json")?,
+        files,
+    })
 }
 
 /// What is wrong with a packed `package.json` that should release
@@ -1218,6 +1705,243 @@ mod tests {
             npm_latest(&output(1, denied, "")),
             Err("Unable to authenticate".to_string())
         );
+    }
+
+    #[test]
+    fn credentials_are_keyed_as_npm_keys_them() {
+        for (registry, key) in [
+            ("https://registry.npmjs.org/", "//registry.npmjs.org/"),
+            ("https://registry.npmjs.org", "//registry.npmjs.org/"),
+            (
+                "https://gitlab.example/api/v4/projects/7/packages/npm/",
+                "//gitlab.example/api/v4/projects/7/packages/npm/",
+            ),
+            // npm keys a registry by the directory of its URL.
+            (
+                "https://gitlab.example/api/v4/projects/7/packages/npm",
+                "//gitlab.example/api/v4/projects/7/packages/",
+            ),
+            ("http://127.0.0.1:4873/", "//127.0.0.1:4873/"),
+            ("http://localhost:4873/", "//localhost:4873/"),
+            (
+                "https://Registry.Example:443/a%20b/",
+                "//registry.example/a%20b/",
+            ),
+            ("http://[::1]:4873/", "//[::1]:4873/"),
+        ] {
+            assert_eq!(credentials_key(registry).as_deref(), Ok(key), "{registry}");
+        }
+        for (registry, problem) in [
+            ("registry.npmjs.org", "not a URL"),
+            ("file:///srv/registry/", "not an http or https URL"),
+            // Over http the token would travel unencrypted.
+            (
+                "http://registry.example/",
+                "would carry the token unencrypted",
+            ),
+            (
+                "http://127.0.0.1.example/",
+                "would carry the token unencrypted",
+            ),
+            ("http://10.0.0.5:4873/", "would carry the token unencrypted"),
+            (
+                "https://user:secret@registry.example/",
+                "credentials of its own",
+            ),
+            (
+                "https://registry.example/?token=secret",
+                "a query or a fragment",
+            ),
+            ("https://registry.example/a=b/", "cannot name"),
+            ("https://registry.example/${HOME}/", "cannot name"),
+            ("https://registry.example/a;b/", "cannot name"),
+        ] {
+            let err = credentials_key(registry).unwrap_err();
+            assert!(err.contains(problem), "{registry}: {err}");
+        }
+        // A URL's own credentials are not repeated in the refusal.
+        for registry in [
+            "ftp://user:secret@registry.example/",
+            "https://user:secret@registry.example/",
+            "https://user:secret@/",
+        ] {
+            let err = credentials_key(registry).unwrap_err();
+            assert!(!err.contains("secret"), "{err}");
+        }
+    }
+
+    #[test]
+    fn user_configuration_names_the_variable_and_goes_with_its_value() {
+        let target = Target {
+            file: "package.json".to_string(),
+            name: "@acme/api".to_string(),
+            registry: Some("https://gitlab.example/api/v4/projects/7/packages/npm/".to_string()),
+        };
+        let token = Token {
+            variable: "REGISTRY_TOKEN".to_string(),
+            value: "glpat-secret-value".to_string(),
+        };
+        let root = Path::new(".");
+        let credentials = Credentials::of(Some(&token), root, &target).unwrap();
+        let path = credentials.file.as_ref().unwrap().path().to_path_buf();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "//gitlab.example/api/v4/projects/7/packages/npm/:_authToken=${REGISTRY_TOKEN}\n"
+        );
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o077, 0, "only its owner reads the file");
+        }
+        let args = credentials.args();
+        assert_eq!(args.len(), 1);
+        assert!(!args[0].to_string_lossy().contains("glpat-secret-value"));
+        assert_eq!(
+            credentials.redact("401 for Bearer glpat-secret-value"),
+            "401 for Bearer (the value of REGISTRY_TOKEN)"
+        );
+        assert_eq!(
+            credentials.variables(&["NPM_ID_TOKEN"]),
+            ["REGISTRY_TOKEN", "NPM_ID_TOKEN"]
+        );
+        drop(credentials);
+        assert!(!path.exists());
+
+        // Without a token npm is given nothing.
+        let none = Credentials::of(None, root, &target).unwrap();
+        assert!(none.args().is_empty() && none.file.is_none());
+        assert_eq!(none.variables(&["NPM_ID_TOKEN"]), ["NPM_ID_TOKEN"]);
+
+        // A value too short to be a token is not cut out of a message,
+        // which it would take apart.
+        let short = Token {
+            variable: "REGISTRY_TOKEN".to_string(),
+            value: "1".to_string(),
+        };
+        let credentials = Credentials::of(Some(&short), root, &target).unwrap();
+        assert_eq!(
+            credentials.redact("npm error code E401"),
+            "npm error code E401"
+        );
+
+        // A registry the configuration cannot name gets no file.
+        let odd = Target {
+            registry: Some("https://user:pass@registry.example/".to_string()),
+            ..target
+        };
+        let err = Credentials::of(Some(&token), root, &odd).err().unwrap();
+        assert!(
+            err.starts_with(
+                "`npm.token-variable` names REGISTRY_TOKEN for the registry of package.json, but"
+            ),
+            "{err}"
+        );
+        assert!(!err.contains("glpat-secret-value"));
+    }
+
+    #[test]
+    fn kept_archives_of_two_units_never_share_a_directory() {
+        let work = Path::new("/work");
+        let dirs: Vec<PathBuf> = [
+            ("a", "a"),
+            ("a/archive", "a/archive"),
+            ("@a/b", "."),
+            ("..", "x"),
+        ]
+        .into_iter()
+        .map(|(name, path)| kept_archive_dir(work, &unit(name, path)))
+        .collect();
+        for dir in &dirs {
+            assert_eq!(dir.parent(), Some(Path::new("/work/npm-packed")), "{dir:?}");
+            assert_eq!(dirs.iter().filter(|other| *other == dir).count(), 1);
+        }
+        assert_eq!(dirs[2], Path::new("/work/npm-packed/%40a%2fb"));
+    }
+
+    /// Without the archive the check packed, nothing is published: the
+    /// package is not packed again, unchecked, and no registry is asked.
+    #[test]
+    fn publication_without_the_checked_archive_fails() {
+        let root = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        write(
+            root.path(),
+            "package.json",
+            r#"{"name": "tool", "version": "1.0.0", "scripts": {"prepack": "touch packed"}}"#,
+        );
+        let err = Npm
+            .publish(&PublishRequest {
+                root: root.path().to_path_buf(),
+                units: vec![unit("tool", ".")],
+                package: crate::adapter::VersionQuery {
+                    unit: unit("tool", "."),
+                    version: "1.0.0".to_string(),
+                },
+                publishing: Publishing::default(),
+                released: Vec::new(),
+                work: work.path().to_path_buf(),
+            })
+            .unwrap_err();
+        assert!(
+            err.message.contains("left no archive of the package"),
+            "{}",
+            err.message
+        );
+        assert!(!root.path().join("packed").exists());
+    }
+
+    /// The archive of a publication is the one the check kept, and only
+    /// where the unit's directory holds exactly that one: no directory, an
+    /// empty one and one with a second archive all leave it without.
+    #[test]
+    fn kept_archive_is_the_one_archive_of_its_directory() {
+        let work = tempfile::tempdir().unwrap();
+        let dir = kept_archive_dir(work.path(), &unit("tool", "."));
+        assert_eq!(kept_archive(&dir), None);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(kept_archive(&dir), None);
+        std::fs::write(dir.join("notes.txt"), "").unwrap();
+        assert_eq!(kept_archive(&dir), None);
+        std::fs::write(dir.join("tool-1.0.0.tgz"), "").unwrap();
+        assert_eq!(kept_archive(&dir), Some(dir.join("tool-1.0.0.tgz")));
+        std::fs::write(dir.join("tool-0.9.0.tgz"), "").unwrap();
+        assert_eq!(kept_archive(&dir), None);
+    }
+
+    #[test]
+    fn content_of_a_packed_archive() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("api-1.0.0.tgz");
+        let mut builder = tar::Builder::new(flate2::write::GzEncoder::new(
+            std::fs::File::create(&archive).unwrap(),
+            flate2::Compression::default(),
+        ));
+        for file in [
+            "package/package.json",
+            "package/dist/index.js",
+            "other/NOTICE",
+        ] {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(2);
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder.append_data(&mut header, file, &b"{}"[..]).unwrap();
+        }
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(tar::EntryType::Directory);
+        header.set_size(0);
+        header.set_mode(0o755);
+        header.set_cksum();
+        builder
+            .append_data(&mut header, "package/prebuilds/", &b""[..])
+            .unwrap();
+        builder.into_inner().unwrap().finish().unwrap();
+        let packed = read_packed(&archive).unwrap();
+        assert_eq!(
+            packed.files.iter().collect::<Vec<_>>(),
+            ["dist/index.js", "package.json"]
+        );
+        assert_eq!(packed.manifest, serde_json::json!({}));
     }
 
     #[test]

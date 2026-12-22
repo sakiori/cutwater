@@ -8,6 +8,7 @@ mod npm;
 mod pnpm;
 mod walk;
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use schemars::JsonSchema;
@@ -380,6 +381,15 @@ pub trait Adapter: Sync {
     /// Never replaces or withdraws a version.
     fn publish(&self, request: &PublishRequest) -> Result<Published, AdapterError>;
 
+    /// Checks, before the run publishes anything, what publishing the
+    /// packages needs beyond the tools: the credentials the configuration
+    /// names and the files it requires in the packages. What it prepares
+    /// for that it leaves in the run's directory, and `publish` publishes
+    /// it.
+    fn check_publishing(&self, _request: &PublishCheckRequest) -> Result<Prepared, AdapterError> {
+        Ok(Prepared::default())
+    }
+
     /// Whether publishing a unit needs its registry to list the units it
     /// depends on, as cargo does, which resolves a crate's dependencies
     /// from the registry as it packages the crate.
@@ -409,6 +419,35 @@ pub struct Tools {
     pub tools: Vec<String>,
 }
 
+/// What the configuration says of publishing an adapter's units.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Publishing {
+    /// The environment variable that holds the registry's token, which the
+    /// adapter names to its tool and never writes anywhere.
+    pub token_variable: Option<String>,
+    /// The files each unit's published package must hold, relative to the
+    /// package's root, by unit; a unit that requires none is absent.
+    pub required_files: BTreeMap<String, Vec<String>>,
+}
+
+/// The request to check, before anything is published, what publishing
+/// units needs.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PublishCheckRequest {
+    pub root: PathBuf,
+    /// The adapter's units.
+    pub units: Vec<UnitRef>,
+    /// The units the run is about to publish, each with its version.
+    pub packages: Vec<VersionQuery>,
+    pub publishing: Publishing,
+    /// Whether the run still publishes, so that what the units publish is
+    /// prepared and checked; false where it has failed already, and only
+    /// what costs nothing is checked.
+    pub packing: bool,
+    /// The run's directory, as [`PublishRequest::work`].
+    pub work: PathBuf,
+}
+
 /// The request to publish a version of a unit.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PublishRequest {
@@ -416,6 +455,7 @@ pub struct PublishRequest {
     /// The adapter's units.
     pub units: Vec<UnitRef>,
     pub package: VersionQuery,
+    pub publishing: Publishing,
     /// The released version of every unit of the repository, which a
     /// release build passes on to the build.
     pub released: Vec<VersionWrite>,
@@ -491,6 +531,7 @@ pub struct PublishedRequest {
     /// The adapter's units.
     pub units: Vec<UnitRef>,
     pub queries: Vec<VersionQuery>,
+    pub publishing: Publishing,
     /// The released version of every unit of the repository, as the
     /// manifest holds it; empty where none is known yet, as in `init`.
     pub released: Vec<VersionWrite>,
@@ -630,11 +671,57 @@ pub fn without_cargo_tokens(command: &mut std::process::Command) -> &mut std::pr
 /// The job's ID token that crates.io's trusted publishing exchanges.
 pub const CRATES_IO_ID_TOKEN: &str = "CRATES_IO_ID_TOKEN";
 
-/// Keeps the job's ID token for crates.io from `command`: only this process
-/// exchanges it, and until then it is worth a crates.io token to whatever
-/// reads it, a package's lifecycle script included.
-pub fn without_id_token(command: &mut std::process::Command) -> &mut std::process::Command {
-    command.env_remove(CRATES_IO_ID_TOKEN)
+/// The job's ID token that npm's trusted publishing exchanges.
+pub const NPM_ID_TOKEN: &str = "NPM_ID_TOKEN";
+
+/// The job's ID token that npm signs a publication's provenance with.
+pub const SIGSTORE_ID_TOKEN: &str = "SIGSTORE_ID_TOKEN";
+
+/// The variables that `npm.token-variable` names in the configurations read
+/// so far.
+static NPM_TOKEN_VARIABLES: std::sync::RwLock<Vec<String>> = std::sync::RwLock::new(Vec::new());
+
+/// Names the variable that holds the npm registry's token, as a
+/// configuration names it, so that no process this one starts from now on
+/// receives it but npm's questions to the registry and its publications. A
+/// variable stays named when another configuration is read after it, as
+/// `mr` reads the one of the default branch's tip.
+pub fn keep_npm_token_to_npm(variable: &str) {
+    let mut variables = NPM_TOKEN_VARIABLES
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !variables.iter().any(|named| named == variable) {
+        variables.push(variable.to_string());
+    }
+}
+
+/// The variables of the job's credentials for the registries that one
+/// process alone may receive: the ID tokens, each worth a registry token or
+/// a signature to whatever reads it, and the variables of the npm token.
+fn job_credentials() -> Vec<String> {
+    let mut names: Vec<String> = [CRATES_IO_ID_TOKEN, NPM_ID_TOKEN, SIGSTORE_ID_TOKEN]
+        .map(str::to_string)
+        .into();
+    names.extend(
+        NPM_TOKEN_VARIABLES
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .cloned(),
+    );
+    names
+}
+
+/// Keeps the job's credentials for the registries from `command`: git, a
+/// package manager that packs, with the lifecycle scripts it runs, a build
+/// and a repository check never receive them. Only this process exchanges
+/// the ID token for crates.io, and only [`run_tool_with`] hands on the
+/// others, to the one process that uses each.
+pub fn without_job_credentials(command: &mut std::process::Command) -> &mut std::process::Command {
+    for name in job_credentials() {
+        command.env_remove(name);
+    }
+    command
 }
 
 /// The adapter error of a tool that cannot run, naming `file` and what the
@@ -657,10 +744,28 @@ fn run_tool(
     file: &str,
     purpose: &str,
 ) -> Result<std::process::Output, AdapterError> {
+    run_tool_with(command, tool, file, purpose, &[])
+}
+
+/// [`run_tool`] for the one process that uses the job's credentials in the
+/// variables `credentials`, which it receives where the job holds them.
+fn run_tool_with(
+    command: &mut std::process::Command,
+    tool: &str,
+    file: &str,
+    purpose: &str,
+    credentials: &[&str],
+) -> Result<std::process::Output, AdapterError> {
     if tool != "cargo" {
         without_cargo_tokens(command);
     }
-    without_id_token(command)
+    without_job_credentials(command);
+    for name in credentials {
+        if let Some(value) = std::env::var_os(name) {
+            command.env(name, value);
+        }
+    }
+    command
         .envs(PLAIN_OUTPUT)
         .stdin(std::process::Stdio::null())
         .output()
@@ -680,7 +785,7 @@ fn stream_tool(
     if tool != "cargo" {
         without_cargo_tokens(command);
     }
-    let mut child = without_id_token(command)
+    let mut child = without_job_credentials(command)
         .envs(PLAIN_OUTPUT)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
@@ -752,7 +857,7 @@ pub fn refresh(root: &Path, lockfile: &Lockfile) -> Result<(), AdapterError> {
     if tool != "cargo" {
         without_cargo_tokens(&mut command);
     }
-    let output = without_id_token(&mut command)
+    let output = without_job_credentials(&mut command)
         .args(args)
         .envs(PLAIN_OUTPUT)
         .current_dir(root.join(&lockfile.dir))

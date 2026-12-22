@@ -97,12 +97,6 @@ include:
       image: $RUST_IMAGE
       binary: .tools/bin/cutwater
       prepare:
-        # NPM_TOKEN exists only for a package's first publication; npm reads
-        # it from the environment when it reads this file.
-        - |
-          if [ -n "${NPM_TOKEN:-}" ]; then
-            printf '//registry.npmjs.org/:_authToken=${NPM_TOKEN}\n' > "$HOME/.npmrc"
-          fi
         - .gitlab/scripts/stage-npm.sh
       publish-tags:
         - saas-linux-small-amd64

@@ -19,8 +19,8 @@ use serde::Serialize;
 use super::Repository;
 use super::check::disagreements;
 use crate::adapter::{
-    AdapterKind, PublishOutcome, PublishRequest, PublishedRequest, ToolsRequest, UnitRef,
-    VersionQuery, VersionWrite,
+    AdapterKind, PublishCheckRequest, PublishOutcome, PublishRequest, PublishedRequest,
+    ToolsRequest, UnitRef, VersionQuery, VersionWrite,
 };
 use crate::assets::{self, Asset};
 use crate::changelog;
@@ -922,6 +922,8 @@ impl<'r> Run<'r> {
                 ))?;
             }
         }
+        let packing = self.record.errors.len() == earlier_errors;
+        self.check_publishing(&members, &states, packing)?;
         if self.record.errors.len() > earlier_errors {
             // A registry that does not answer may answer the next run, and
             // a release build fails again until it is mended; the other
@@ -1318,6 +1320,7 @@ impl<'r> Run<'r> {
                 unit: self.unit_ref(unit),
                 version: unit.version.clone(),
             },
+            publishing: self.repo.publishing(unit.adapter),
             released: self.versions.clone(),
             work,
         }) {
@@ -1646,6 +1649,7 @@ impl<'r> Run<'r> {
                 root: self.repo.git.root().to_path_buf(),
                 units: self.unit_refs(kind),
                 queries,
+                publishing: self.repo.publishing(kind),
                 released: self.versions.clone(),
                 work,
             })?;
@@ -1705,6 +1709,54 @@ impl<'r> Run<'r> {
                 Err(err) => self.fail(Severity::Trouble, err.to_string()),
             }
         }
+    }
+
+    /// Fails for what publishing the units that are not in their registries
+    /// lacks beyond the tools, as each adapter finds it: the registry token
+    /// the configuration names, and the files it requires in the packages.
+    /// With `packing`, the adapters prepare what the units publish; a run
+    /// that has failed already prepares nothing.
+    fn check_publishing(
+        &mut self,
+        members: &[usize],
+        states: &BTreeMap<usize, UnitFate>,
+        packing: bool,
+    ) -> Result<()> {
+        for kind in AdapterKind::ALL {
+            let packages: Vec<VersionQuery> = members
+                .iter()
+                .map(|&member| (&self.released[member], states[&member].0))
+                .filter(|(unit, state)| {
+                    unit.adapter == kind
+                        && matches!(state, UnitState::WouldPublish | UnitState::Unknown)
+                })
+                .map(|(unit, _)| VersionQuery {
+                    unit: self.unit_ref(unit),
+                    version: unit.version.clone(),
+                })
+                .collect();
+            if packages.is_empty() {
+                continue;
+            }
+            let work = self.work_dir()?;
+            let checked = kind.adapter().check_publishing(&PublishCheckRequest {
+                root: self.repo.git.root().to_path_buf(),
+                units: self.unit_refs(kind),
+                packages,
+                publishing: self.repo.publishing(kind),
+                packing,
+                work,
+            });
+            match checked {
+                Ok(checked) => {
+                    for problem in checked.problems {
+                        self.fail(Severity::Trouble, problem.to_string());
+                    }
+                }
+                Err(err) => self.fail(Severity::Trouble, err.to_string()),
+            }
+        }
+        Ok(())
     }
 
     /// Fails when the bot may not create a tag it is about to create, or
@@ -1850,7 +1902,7 @@ impl<'r> Run<'r> {
         if unit.assets.is_empty() {
             return Ok(Vec::new());
         }
-        let found = assets::resolve(self.repo.git.root(), unit)?;
+        let found = assets::resolve(self.repo.git.root(), unit, &released.version)?;
         let existing = forge.package_files(&unit.registry_name, &released.version)?;
         let mut checked = Vec::new();
         for asset in found {

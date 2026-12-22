@@ -97,7 +97,7 @@ pub fn run(root: &Path, checks: &[&CheckSettings], input: &Input) -> Result<bool
         std::io::stdout().flush()?;
         let mut command = Command::new(program);
         crate::adapter::without_cargo_tokens(&mut command);
-        let mut child = crate::adapter::without_id_token(&mut command)
+        let mut child = crate::adapter::without_job_credentials(&mut command)
             .args(args)
             .current_dir(root)
             .stdin(Stdio::piped())

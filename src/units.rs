@@ -34,8 +34,12 @@ pub struct Unit {
     /// registry.
     pub registry_name: String,
     /// The patterns of the unit's release assets, relative to the
-    /// repository root.
+    /// repository root, in which `{version}` stands for the version the
+    /// unit releases.
     pub assets: Vec<String>,
+    /// The files the unit's published package must hold, relative to the
+    /// package's root.
+    pub required_files: Vec<String>,
 }
 
 /// Gitignore-style patterns: a pattern applies to the files and directories
@@ -189,7 +193,7 @@ impl Units {
             let discovery = kind.adapter().discover(&DiscoverRequest {
                 root: root.to_path_buf(),
             })?;
-            for excluded in &settings.exclude {
+            for excluded in settings.exclude {
                 if !discovery
                     .units
                     .iter()
@@ -304,7 +308,7 @@ impl Units {
                 (None, Some(_)) => None,
                 (template, None) => {
                     let adapter = candidate.adapter;
-                    let adapter_tag = config.discovery(adapter).tag.as_deref();
+                    let adapter_tag = config.discovery(adapter).tag;
                     let (template, owner) = match (template, adapter_tag) {
                         (Some(template), _) => (template, format!("the `tag` of unit `{name}`")),
                         (None, Some(template)) => {
@@ -367,6 +371,26 @@ impl Units {
                 ));
                 continue;
             }
+            let required_files = settings
+                .and_then(|s| s.required_files.clone())
+                .unwrap_or_default();
+            if !required_files.is_empty() && candidate.adapter != AdapterKind::Npm {
+                problems.push(format!(
+                    "{CONFIG_FILE}: unit `{name}` sets `required-files`, which `publish` looks \
+                     for in the packed archive of an npm package, but it is a {} unit",
+                    candidate.adapter
+                ));
+                continue;
+            }
+            if let Some(problem) = required_files
+                .iter()
+                .find_map(|file| required_file_problem(file))
+            {
+                problems.push(format!(
+                    "{CONFIG_FILE}: the `required-files` of unit `{name}`: {problem}"
+                ));
+                continue;
+            }
             units.push(Unit {
                 name: name.clone(),
                 path: candidate.path.clone(),
@@ -376,6 +400,7 @@ impl Units {
                 tag,
                 registry_name,
                 assets,
+                required_files,
             });
         }
         let paths: Vec<String> = units.iter().map(|unit| unit.path.clone()).collect();
@@ -572,9 +597,29 @@ fn asset_pattern_problem(pattern: &str) -> Option<String> {
             "`{pattern}` leaves the repository; give it relative to the repository root"
         ));
     }
-    globset::Glob::new(pattern)
+    globset::Glob::new(&crate::assets::for_version(pattern, "0.0.0"))
         .err()
         .map(|err| format!("`{pattern}`: {err}"))
+}
+
+/// What is wrong with a required file, `None` when it is the path of a
+/// file below the package's root.
+fn required_file_problem(file: &str) -> Option<String> {
+    if file.is_empty()
+        || file.contains('\\')
+        || file.split('/').any(|part| matches!(part, "" | "." | ".."))
+    {
+        return Some(format!(
+            "`{file}` is not the path of a file below the package's root, such as \
+             `dist/index.js`"
+        ));
+    }
+    if file.contains(['*', '?', '[', ']', '{', '}']) {
+        return Some(format!(
+            "`{file}` is a pattern, but each required file is named by its path"
+        ));
+    }
+    None
 }
 
 /// No two units may share a registry name, as their assets would mix.
@@ -934,6 +979,74 @@ mod tests {
         assert_eq!(
             web.tag.as_ref().unwrap().render("@acme/web", "1.0.0"),
             "@acme/web-v1.0.0"
+        );
+    }
+
+    #[test]
+    fn required_files_are_paths_in_an_npm_package() {
+        let root = repo(&["a", "b"]);
+        let unit = |settings: &str| {
+            format!("[[unit]]\nname = \"a\"\npath = \"a\"\nadapter = \"npm\"\n{settings}\n")
+        };
+        let units = resolve(
+            root.path(),
+            &unit("required-files = [\"dist/index.js\", \"NOTICE\"]"),
+        )
+        .unwrap();
+        assert_eq!(
+            units.get("a").unwrap().required_files,
+            ["dist/index.js", "NOTICE"]
+        );
+        for (file, problem) in [
+            ("", "is not the path of a file below the package's root"),
+            ("/dist/index.js", "is not the path of a file"),
+            ("../LICENSE", "is not the path of a file"),
+            ("dist/", "is not the path of a file"),
+            ("./NOTICE", "is not the path of a file"),
+            ("dist\\\\index.js", "is not the path of a file"),
+            (
+                "dist/*.js",
+                "is a pattern, but each required file is named by its path",
+            ),
+            ("dist/{version}.js", "is a pattern"),
+        ] {
+            let message = error(
+                root.path(),
+                &unit(&format!("required-files = [\"{file}\"]")),
+            );
+            assert!(
+                message.contains("the `required-files` of unit `a`") && message.contains(problem),
+                "{file}: {message}"
+            );
+        }
+        let message = error(
+            root.path(),
+            "[[unit]]\nname = \"b\"\npath = \"b\"\nadapter = \"cargo\"\nrequired-files = [\"x\"]\n",
+        );
+        assert!(
+            message.contains("unit `b` sets `required-files`")
+                && message.contains("it is a cargo unit"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn asset_patterns_may_name_the_version() {
+        let root = repo(&["a"]);
+        let unit = |assets: &str| {
+            format!(
+                "[[unit]]\nname = \"a\"\npath = \"a\"\nadapter = \"npm\"\nassets = [\"{assets}\"]\n"
+            )
+        };
+        let units = resolve(root.path(), &unit("dist/a-{version}-*.tar.gz")).unwrap();
+        assert_eq!(
+            units.get("a").unwrap().assets,
+            ["dist/a-{version}-*.tar.gz"]
+        );
+        let message = error(root.path(), &unit("dist/a-{version}-[.tar.gz"));
+        assert!(
+            message.contains("the `assets` patterns of unit `a`: `dist/a-{version}-[.tar.gz`"),
+            "{message}"
         );
     }
 
