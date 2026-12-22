@@ -30,6 +30,17 @@ run = "cargo clippy --workspace --all-targets --locked -- -D warnings"
 # how other crates are built; when git cannot say what changed; and when the build left no
 # record of the files a crate or its build script read. A crate at the workspace's root holds
 # those files, so a change in it runs every test too.
+#
+# What the build recorded does not show a file a test reads when it runs. A workspace with a
+# crate whose tests read other crates' files that way names the crate in its Cargo.toml, and
+# every narrowed run takes that crate's tests too:
+#
+#   [workspace.metadata.sakiori-ci]
+#   test-always = ["<package>"]
+#
+# A name there that is no package of the workspace fails every run with RUST_TESTS_SINCE, the
+# ones that end up running every test too: a name nothing answers to would run no test and say
+# nothing.
 ["rust:test"]
 description = "Run the tests of the workspace with cargo-nextest; with RUST_TESTS_SINCE=<commit>, those a change since then reaches"
 run = '''
@@ -47,8 +58,23 @@ listed=0
 RUST_CHANGED_SINCE="$since" RUST_CHANGED_LIST="$list" mise run --quiet rust:changed || listed=$?
 changed=$(cat "$list")
 rm -f "$list"
-[ "$listed" -eq 0 ] || everything "what changed since $since cannot be listed"
 metadata=$(cargo metadata --no-deps --format-version 1 --locked)
+# The packages whose tests every narrowed run takes, or why the list cannot be followed.
+always=$(printf '%s\n' "$metadata" | jq -r '
+  (.metadata | objects | .["sakiori-ci"] | objects | .["test-always"] | values) as $named
+  | "workspace.metadata.sakiori-ci.test-always of Cargo.toml" as $key
+  | if ($named | type) != "array" or any($named[]; type != "string") then
+      "wrong \($key) is \($named | tojson), and no list of package names"
+    else
+      ($named - [.packages[].name]) as $unknown
+      | if $unknown != [] then "wrong \($key) names \($unknown | join(", ")), and the workspace has no package of that name"
+        else $named | unique[] end
+    end
+')
+case $always in
+  "wrong "*) echo "rust:test cannot narrow the tests: ${always#wrong }." >&2; exit 1 ;;
+esac
+[ "$listed" -eq 0 ] || everything "what changed since $since cannot be listed"
 # The crates whose directory holds a changed file, or why every test runs.
 held=$(printf '%s\n' "$changed" | jq -Rrn --argjson metadata "$metadata" '
   ($metadata.workspace_root + "/") as $root
@@ -149,8 +175,11 @@ readers=$({
 case $readers in
   "all "*) everything "${readers#all }" ;;
 esac
-filter=$(printf '%s\n%s\n' "$held" "$readers" | sort -u | sed -n "s/..*/rdeps(=&)/p" | paste -sd "|" - | sed "s/|/ | /g")
-echo "rust:test runs the tests of the crates changed since $since, of the crates that read a changed file, and of the crates that depend on either: $filter" >&2
+filter=$({
+  printf '%s\n%s\n' "$held" "$readers" | sort -u | sed -n "s/..*/rdeps(=&)/p"
+  printf '%s\n' "$always" | sed -n "s/..*/package(=&)/p"
+} | paste -sd "|" - | sed "s/|/ | /g")
+echo "rust:test runs the tests of the crates changed since $since, of the crates that read a changed file, and of the crates that depend on either${always:+, and of the packages Cargo.toml names in workspace.metadata.sakiori-ci.test-always}: $filter" >&2
 exec cargo nextest run --workspace --locked --no-tests=pass -E "$filter"
 '''
 
@@ -177,11 +206,74 @@ run = "cargo deny --locked check bans licenses sources"
 
 # Advisories (the RustSec database) and yanked versions, as deny.toml sets them: what changes with
 # the day, so the check can fail for a commit it passed before. cargo-deny tells a yanked version
-# only from Cargo's cached index entries, which a fresh machine lacks; a dry-run update fetches
-# the current entry of every locked crate without changing Cargo.lock.
+# from the index entries Cargo keeps on the machine, which nothing it runs fetches again: a
+# machine that fetched an entry before the version was yanked would pass. A dry-run update
+# fetches the current entry of every locked crate without changing Cargo.lock, and fails where
+# the index cannot be read, which fails the task.
+#
+# The update also fails where the index was read and a version that a Cargo.toml requires
+# exactly (`=1.2.3`) is yanked there, as it selects versions anew and may not select that one.
+# Cargo has one exit status for both and names the yanked version in what it prints (`version
+# 1.2.3 is yanked`, under `failed to select a version for the requirement`); it says the same
+# from the entries it keeps when it is set to stay offline, and then adds a note on offline
+# mode, which the task takes for an index it could not read. tests/rust-advisories.sh holds
+# Cargo to these words. Such a version is a finding of this check, as a yanked version is that
+# cargo-deny reports: the task goes on to cargo-deny and then fails, whatever deny.toml makes of
+# yanked versions.
+#
+# A workspace whose lock file is another project's, a fork that keeps its upstream's, cannot
+# answer an advisory, and says so in its Cargo.toml:
+#
+#   [workspace.metadata.sakiori-ci]
+#   advisories-may-fail = true
+#
+# The task then prints what was found, says that the failure is allowed, and passes. That holds
+# for a finding alone: what cargo-deny found, and a yanked version required exactly. cargo-deny
+# has one exit status for a finding and for a check it could not make (no advisory database, a
+# deny.toml or a lock file it cannot read), and prints its verdict, a line `advisories FAILED` on
+# standard output, only once it has checked; without that line the task fails as cargo-deny did.
+# Where the failure was allowed, the task writes why into the file RUST_ADVISORIES_ALLOWED names,
+# which is how the job `advisories` tells it from a check that found nothing.
 ["rust:advisories"]
 description = "Check the dependencies against the advisories of the RustSec database with cargo-deny"
-run = ["cargo update --dry-run", "cargo deny --locked check advisories"]
+run = '''
+set -eu
+index=$(mktemp)
+verdict=$(mktemp)
+updated=0
+cargo update --dry-run 2> "$index" || updated=$?
+cat "$index" >&2
+if [ "$updated" -ne 0 ]; then
+  if ! grep -q "failed to select a version for the requirement" "$index" ||
+    ! grep -q "version [^ ]* is yanked" "$index" || grep -q "offline mode" "$index"; then
+    rm -f "$index" "$verdict"
+    exit "$updated"
+  fi
+  echo "rust:advisories goes on to cargo-deny: Cargo read the index, where a version that a Cargo.toml requires exactly is yanked, which this check counts as a finding." >&2
+fi
+status=0
+cargo deny --locked check advisories > "$verdict" || status=$?
+cat "$verdict"
+found=$(grep -c "^advisories [^,]*FAILED" "$verdict" || true)
+rm -f "$index" "$verdict"
+[ "$status" -ne 0 ] || [ "$updated" -ne 0 ] || exit 0
+allowed=$(cargo metadata --no-deps --format-version 1 --locked |
+  jq -r '[.metadata | objects | .["sakiori-ci"] | objects | .["advisories-may-fail"]] == [true]')
+what="what cargo-deny found"
+if [ "$status" -eq 0 ]; then
+  # cargo-deny checked and passed: the yanked version alone fails the task, as the update did.
+  status=$updated found=1 what="the yanked version that a Cargo.toml requires exactly"
+  [ "$allowed" = true ] || echo "rust:advisories failed on $what, which cargo-deny passed." >&2
+fi
+[ "$allowed" = true ] || exit "$status"
+if [ "$found" -eq 0 ]; then
+  echo "rust:advisories failed before cargo-deny gave its verdict on the advisories, which workspace.metadata.sakiori-ci.advisories-may-fail of Cargo.toml does not allow: it allows a finding, not a check that could not be made." >&2
+  exit "$status"
+fi
+why="Cargo.toml of the workspace sets workspace.metadata.sakiori-ci.advisories-may-fail, as a project does whose lock file is another project's"
+echo "rust:advisories failed on $what, and the failure is allowed: $why." >&2
+[ -z "${RUST_ADVISORIES_ALLOWED:-}" ] || printf '%s\n' "$why" > "$RUST_ADVISORIES_ALLOWED"
+'''
 
 # The files changed since the commit RUST_CHANGED_SINCE, in the working tree too, and the new
 # files git does not ignore: one path a line, relative to the workspace's directory, with ../ for
