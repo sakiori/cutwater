@@ -1,5 +1,15 @@
 # cutwater
 
+## 0.4.0
+
+### Patch Changes
+
+- Updated dependencies
+  - @sakiori/cutwater-bin-darwin-arm64@0.4.0
+  - @sakiori/cutwater-bin-darwin-x64@0.4.0
+  - @sakiori/cutwater-bin-linux-arm64@0.4.0
+  - @sakiori/cutwater-bin-linux-x64@0.4.0
+
 ## 0.3.0
 
 ### Minor Changes
