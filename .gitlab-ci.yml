@@ -27,8 +27,8 @@
 #   hand or by the API, even on the release commit, builds, signs and stages
 #   nothing; its cutwater-publish checks that releases are published, and
 #   fails where one is not, as its files are missing.
-# - A schedule of the default branch runs cargo-deny, so that a new RustSec
-#   advisory fails without a change.
+# - A schedule of the default branch runs the flow's job advisories, so that
+#   a new RustSec advisory fails without a change.
 #
 # cutwater releases itself through its own CI/CD component, templates/
 # release.yml, with the executable that the tool job builds from the
@@ -69,7 +69,7 @@
 # release build, xtask included, so they compile without it.
 
 include:
-  - component: gitlab.com/sakiori-oss/ci/pipeline@0.10.0
+  - component: gitlab.com/sakiori-oss/ci/pipeline@0.11.0
     inputs:
       skip:
         # Merge request pipelines, the default branch's pushes and schedules,
@@ -81,14 +81,14 @@ include:
           when: never
         - if: $CI_COMMIT_BRANCH && $CI_COMMIT_BRANCH != $CI_DEFAULT_BRANCH && $CI_PIPELINE_SOURCE =~ /^(push|schedule)$/
           when: never
-  - component: gitlab.com/sakiori-oss/ci/rust@0.10.0
-  - component: gitlab.com/sakiori-oss/ci/rust-checks@0.10.0
+  - component: gitlab.com/sakiori-oss/ci/rust@0.11.0
+  - component: gitlab.com/sakiori-oss/ci/rust-checks@0.11.0
     inputs:
       # The tests run npm, pnpm and cargo, as the tool does for npm and Cargo
       # units.
       test-tools: [node, pnpm]
-  - component: gitlab.com/sakiori-oss/ci/ci-scripts@0.10.0
-  - component: gitlab.com/sakiori-oss/ci/tools@0.10.0
+  - component: gitlab.com/sakiori-oss/ci/ci-scripts@0.11.0
+  - component: gitlab.com/sakiori-oss/ci/tools@0.11.0
   # The CI/CD component from the pipeline's own commit, as GitLab documents
   # for testing a component in its project: it is included exactly as other
   # projects include it, its inputs checked against its spec.
