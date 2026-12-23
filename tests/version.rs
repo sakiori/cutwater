@@ -780,3 +780,38 @@ fn maven_first_release_of_a_new_unit() {
         "0.1.1-SNAPSHOT"
     );
 }
+
+/// A changelog that release-plz wrote keeps its introduction and its
+/// `Unreleased` section above the new release.
+#[test]
+fn release_plz_changelog() {
+    const TOP: &str = "# Changelog\n\n\
+        All notable changes to this project will be documented in this file.\n\n\
+        The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),\n\
+        and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).\n\n\
+        ## [Unreleased]\n\n";
+    const OLD: &str = "## [1.4.2](https://example.com/api/compare/v1.4.1...v1.4.2) - 2026-12-01\n\n\
+        ### Fixed\n\n- Fix the export.\n\n\
+        ## [1.4.1](https://example.com/api/releases/tag/v1.4.1) - 2026-11-01\n\n\
+        ### Other\n\n- Start.\n";
+    let repo = Repo::with(
+        "[npm]\ndiscover = true\ntag = \"v{version}\"\n",
+        &[
+            (".cutwater/versions.toml", &released(&[("api", "1.4.2")])),
+            (
+                "package.json",
+                "{\"name\": \"api\", \"version\": \"1.4.2\"}\n",
+            ),
+            ("CHANGELOG.md", &format!("{TOP}{OLD}")),
+        ],
+    );
+    repo.write(
+        ".changeset/brave-lions-dance.md",
+        &changeset(&[("api", "minor")], "Accept filters."),
+    );
+    repo.cutwater().arg("version").assert().success();
+    assert_eq!(
+        repo.read("CHANGELOG.md"),
+        format!("{TOP}## 1.5.0\n\n### Minor Changes\n\n- Accept filters.\n\n{OLD}")
+    );
+}

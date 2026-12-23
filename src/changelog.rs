@@ -93,8 +93,9 @@ pub fn shared<T: PartialEq>(
 }
 
 /// The changelog `existing`, or a new one titled `# <title>`, with
-/// `section` before its first version heading, or else after its first
-/// line, as Changesets places it.
+/// `section` before its first version heading, as Changesets places it.
+/// Without one, a changelog with an `Unreleased` heading takes it at the
+/// end, above the link definitions, and any other after its first line.
 pub fn prepend(existing: Option<&str>, title: &str, section: &str) -> String {
     let template = format!("\n\n{}\n", section.trim());
     let existing = existing.unwrap_or_default();
@@ -109,6 +110,15 @@ pub fn prepend(existing: Option<&str>, title: &str, section: &str) -> String {
             &existing[at..]
         );
     }
+    if existing.lines().any(is_unreleased_heading) {
+        let (text, links) = split_link_definitions(existing);
+        let mut prepended = format!("{}{template}", text.trim_end());
+        if !links.is_empty() {
+            prepended.push('\n');
+            prepended.push_str(links);
+        }
+        return prepended;
+    }
     match existing.find('\n') {
         Some(at) => format!("{}{template}{}", &existing[..at], &existing[at + 1..]),
         None => format!("{existing}{template}"),
@@ -116,8 +126,9 @@ pub fn prepend(existing: Option<&str>, title: &str, section: &str) -> String {
 }
 
 /// The changes the changelog `text` lists for `version`: the text below its
-/// version heading up to the next version heading, `None` when no heading
-/// names the version.
+/// version heading up to the next version heading, without the link
+/// definitions that end a changelog, `None` when no heading names the
+/// version.
 pub fn released_entry(text: &str, version: &str) -> Option<String> {
     let mut lines = text.split_inclusive('\n');
     lines
@@ -126,11 +137,10 @@ pub fn released_entry(text: &str, version: &str) -> Option<String> {
     let body: String = lines
         .take_while(|line| version_heading(line).is_none())
         .collect();
-    Some(body.trim().to_string())
+    Some(split_link_definitions(&body).0.trim().to_string())
 }
 
-/// The offset of the first line that is a Markdown heading starting with a
-/// version, `## 1.2.3`.
+/// The offset of the first line that is a version heading.
 fn first_version_heading(text: &str) -> Option<usize> {
     let mut offset = 0;
     for line in text.split_inclusive('\n') {
@@ -142,18 +152,73 @@ fn first_version_heading(text: &str) -> Option<usize> {
     None
 }
 
-/// The text of a Markdown heading line that starts with a version, `## 1.2.3`.
+/// The version of a Markdown heading line that starts with one, as
+/// Changesets writes it, `## 1.2.3`, or as Keep a Changelog does,
+/// `## [1.2.3]`, either followed by anything, such as a link or a date.
 fn version_heading(line: &str) -> Option<&str> {
+    let text = heading(line)?;
+    let version = match text.strip_prefix('[') {
+        Some(linked) => linked.split_once(']')?.0,
+        None => text.split_whitespace().next()?,
+    };
+    let digits = version.chars().take_while(char::is_ascii_digit).count();
+    let is_version = digits > 0
+        && version[digits..].starts_with('.')
+        && version[digits + 1..].starts_with(|c: char| c.is_ascii_digit());
+    is_version.then_some(version)
+}
+
+/// Whether `line` heads the changes that no release holds yet,
+/// `## [Unreleased]`.
+fn is_unreleased_heading(line: &str) -> bool {
+    heading(line).is_some_and(|text| {
+        let name = match text.strip_prefix('[') {
+            Some(linked) => linked.split_once(']').map_or("", |(name, _)| name),
+            None => text,
+        };
+        name.eq_ignore_ascii_case("unreleased")
+    })
+}
+
+/// The text of a Markdown heading line.
+fn heading(line: &str) -> Option<&str> {
     let hashes = line.chars().take_while(|c| *c == '#').count();
     let rest = &line[hashes..];
-    let after_space = rest.trim_start_matches([' ', '\t']);
-    let digits = after_space.chars().take_while(char::is_ascii_digit).count();
-    let is_heading = (1..=6).contains(&hashes)
-        && after_space.len() < rest.len()
-        && digits > 0
-        && after_space[digits..].starts_with('.')
-        && after_space[digits + 1..].starts_with(|c: char| c.is_ascii_digit());
-    is_heading.then(|| after_space.trim_end())
+    let text = rest.trim_start_matches([' ', '\t']);
+    ((1..=6).contains(&hashes) && text.len() < rest.len()).then(|| text.trim_end())
+}
+
+/// Whether `line` defines a link reference: a label, then a destination that
+/// only a title may follow.
+fn is_link_definition(line: &str) -> bool {
+    let Some((label, rest)) = line.split_once("]:") else {
+        return false;
+    };
+    let mut words = rest.split_whitespace();
+    label.starts_with('[')
+        && !label.starts_with("[^")
+        && words.next().is_some()
+        && words
+            .next()
+            .is_none_or(|title| title.starts_with(['"', '\'', '(']))
+}
+
+/// `text` split before the link reference definitions, `[1.2.3]: <url>`,
+/// and blank lines that end it.
+fn split_link_definitions(text: &str) -> (&str, &str) {
+    let mut end = text.len();
+    let mut links = end;
+    for line in text.split_inclusive('\n').rev() {
+        let definition = is_link_definition(line);
+        if !definition && !line.trim().is_empty() {
+            break;
+        }
+        end -= line.len();
+        if definition {
+            links = end;
+        }
+    }
+    text.split_at(links)
 }
 
 #[cfg(test)]
@@ -272,6 +337,76 @@ mod tests {
         assert_eq!(
             released_entry(&sections, "1.6.0").as_deref(),
             Some("No changes in this release.")
+        );
+    }
+
+    #[test]
+    fn keep_a_changelog_headings() {
+        let new = "## 1.5.0\n\n- New.";
+        for old in [
+            "## [1.4.2]",
+            "## [1.4.2] - 2026-12-23",
+            "## [1.4.2](https://example.com/compare/v1.4.1...v1.4.2) - 2026-12-23",
+            "## [1.4.2] - 2026-12-23 [YANKED]",
+            "### [1.4.2](https://example.com/compare/v1.4.1...v1.4.2) (2026-12-23)",
+            "## 1.4.2 - 2026-12-23",
+        ] {
+            let top = "# Changelog\n\nIntro.\n\n## [Unreleased]\n\n- Pending.\n\n";
+            let existing = format!("{top}{old}\n\n- Old.\n");
+            let text = prepend(Some(&existing), "api", new);
+            assert_eq!(text, format!("{top}{new}\n\n{old}\n\n- Old.\n"), "{old}");
+            assert_eq!(
+                released_entry(&text, "1.5.0").as_deref(),
+                Some("- New."),
+                "{old}"
+            );
+            assert_eq!(
+                released_entry(&text, "1.4.2").as_deref(),
+                Some("- Old."),
+                "{old}"
+            );
+        }
+        assert_eq!(released_entry("## [1.4.2\n\n- Old.\n", "1.4.2"), None);
+    }
+
+    /// A changelog that has no release yet, only the section for the next
+    /// one, as release-plz starts it.
+    #[test]
+    fn first_release_after_unreleased() {
+        let new = "## 0.1.0\n\n- New.";
+        for heading in [
+            "## [Unreleased]",
+            "## Unreleased",
+            "## [unreleased](https://example.com)",
+        ] {
+            let top = format!("# Changelog\n\nIntro.\n\n{heading}\n");
+            let text = prepend(Some(&top), "api", new);
+            assert_eq!(text, format!("{top}\n{new}\n"), "{heading}");
+            assert_eq!(released_entry(&text, "0.1.0").as_deref(), Some("- New."));
+        }
+        let links = "[unreleased]: https://example.com/compare/main\n";
+        let text = prepend(
+            Some(&format!(
+                "# Changelog\n\n## [Unreleased]\n\n- Pending.\n\n{links}"
+            )),
+            "api",
+            new,
+        );
+        assert_eq!(
+            text,
+            format!("# Changelog\n\n## [Unreleased]\n\n- Pending.\n\n{new}\n\n{links}")
+        );
+        assert_eq!(released_entry(&text, "0.1.0").as_deref(), Some("- New."));
+    }
+
+    /// A line that only looks like a link definition is part of its entry.
+    #[test]
+    fn link_definitions_end_no_entry() {
+        let text = "## 1.0.0\n\n- Start.\n\n[Note]: read the guide.\n\n\
+                    [1.0.0]: https://example.com \"First\"\n";
+        assert_eq!(
+            released_entry(text, "1.0.0").as_deref(),
+            Some("- Start.\n\n[Note]: read the guide.")
         );
     }
 
