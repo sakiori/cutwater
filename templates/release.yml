@@ -139,7 +139,10 @@ spec:
         case "$(uname -s)-$(uname -m)" in
           Linux-x86_64 | Linux-amd64) echo x86_64-unknown-linux-musl ;;
           Linux-aarch64 | Linux-arm64) echo aarch64-unknown-linux-musl ;;
-          Darwin-x86_64) echo x86_64-apple-darwin ;;
+          Darwin-x86_64)
+            echo "cutwater has no binary for Macs on Intel: run this job on Linux or on Apple silicon. On the Mac itself, cargo install --locked cutwater builds one" >&2
+            return 1
+            ;;
           Darwin-arm64 | Darwin-aarch64) echo aarch64-apple-darwin ;;
           *)
             echo "cutwater has no release for $(uname -s) on $(uname -m)" >&2
@@ -184,7 +187,6 @@ spec:
         case "$2" in
           x86_64-unknown-linux-musl) set -- "$1" cosign-linux-amd64 424e2c97d0b45fd7a6b608a87f090f35633f4c23ece5f092d48bba11aaf4bbfa "$3" ;;
           aarch64-unknown-linux-musl) set -- "$1" cosign-linux-arm64 ade83b7aac62e131cacfe96d958948b2150cc9efec46a570a2649b8e27dedad2 "$3" ;;
-          x86_64-apple-darwin) set -- "$1" cosign-darwin-amd64 9d1e4abe2b6be279ed0d2ff706fde1ccd738747c834e3e6d44039c238867334f "$3" ;;
           aarch64-apple-darwin) set -- "$1" cosign-darwin-arm64 9f9b8cd557cf2e5b3df3373a00baa005a86b02391e3e06dd0ce37b3a1533d3a4 "$3" ;;
           *) echo "cosign is not pinned for $2" >&2; return 1 ;;
         esac

@@ -8,9 +8,9 @@
 //   node ../check-package.mjs [<os> <cpu>]
 import { accessSync, constants, readFileSync } from "node:fs";
 
-// The ELF machine and the Mach-O CPU type of each npm cpu.
+// The ELF machine and the Mach-O CPU type of each npm cpu that has a package.
 const ELF_MACHINE = { x64: 0x3e, arm64: 0xb7 };
-const MACHO_CPU = { x64: 0x01000007, arm64: 0x0100000c };
+const MACHO_CPU = { arm64: 0x0100000c };
 
 function fail(message) {
   console.error(`${process.cwd()}: ${message}; .gitlab/scripts/stage-npm.sh stages it from the release archives`);

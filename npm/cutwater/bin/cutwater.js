@@ -6,13 +6,19 @@ const { spawnSync } = require("node:child_process");
 
 const PACKAGES = {
   "darwin arm64": "@sakiori/cutwater-bin-darwin-arm64",
-  "darwin x64": "@sakiori/cutwater-bin-darwin-x64",
   "linux arm64": "@sakiori/cutwater-bin-linux-arm64",
   "linux x64": "@sakiori/cutwater-bin-linux-x64",
 };
 
 const platform = `${process.platform} ${process.arch}`;
 const name = PACKAGES[platform];
+if (platform === "darwin x64") {
+  console.error(
+    "cutwater has no binary for Macs on Intel; `cargo install --locked cutwater` builds one. " +
+      "On a Mac with Apple silicon, this Node.js is built for Intel: install cutwater with one for arm64.",
+  );
+  process.exit(2);
+}
 if (name === undefined) {
   console.error(`cutwater has no executable for ${platform}; it runs on ${Object.keys(PACKAGES).join(", ")}.`);
   process.exit(2);

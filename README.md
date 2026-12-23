@@ -8,7 +8,7 @@ cutwater supports npm packages (pnpm and npm workspaces, single packages), Cargo
 
 ## Install
 
-Each release of cutwater is a GitLab Release with the tag `<version>`, such as `1.2.3`, the crate `cutwater` on crates.io, and the npm package `cutwater`, which installs the executable for its platform from one of the packages `@sakiori/cutwater-bin-<os>-<cpu>`. The executables are built for Linux, statically linked against musl, and for macOS, on x86_64 and arm64.
+Each release of cutwater is a GitLab Release with the tag `<version>`, such as `1.2.3`, the crate `cutwater` on crates.io, and the npm package `cutwater`, which installs the executable for its platform from one of the packages `@sakiori/cutwater-bin-<os>-<cpu>`. The executables are built for Linux on x86_64 and arm64, statically linked against musl, and for macOS on Apple silicon. There is none for Macs on Intel, where `cargo install --locked cutwater` builds one.
 
 ```sh
 cargo binstall cutwater                        # the release archive
@@ -544,7 +544,7 @@ include:
 
 The component is not in the CI/CD Catalog, so partial versions such as `@1.2` and `~latest` do not resolve: GitLab's documentation requires a catalog release to be created by the `release` keyword in a CI job, not through the Releases API, through which cutwater creates its releases, and the only other way, `glab repo publish catalog`, is experimental and behind a feature flag.
 
-Every job installs the cutwater release that the tag names: it downloads the archive of the runner's platform, `SHA256SUMS` and `SHA256SUMS.sigstore.json`, verifies with cosign, pinned by version and checksum in the component, that cutwater's release pipeline signed `SHA256SUMS`, and checks the archive against it; it fails before running anything when either check fails. The tool lives outside the project directory, so no package takes it in. A component included by a branch or a commit has no release to install and fails, unless `binary` names an executable the pipeline built, as cutwater's own pipeline does.
+Every job installs the cutwater release that the tag names, on Linux or on a Mac with Apple silicon: it downloads the archive of the runner's platform, `SHA256SUMS` and `SHA256SUMS.sigstore.json`, verifies with cosign, pinned by version and checksum in the component, that cutwater's release pipeline signed `SHA256SUMS`, and checks the archive against it; it fails before running anything when either check fails. The tool lives outside the project directory, so no package takes it in. A component included by a branch or a commit has no release to install and fails, unless `binary` names an executable the pipeline built, as cutwater's own pipeline does.
 
 The inputs:
 

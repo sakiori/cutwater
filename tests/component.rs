@@ -176,7 +176,7 @@ fn release(server: &mut Server, listed: Option<&str>) -> Vec<mockito::Mock> {
     let name = format!("cutwater-1.4.0-{}.tar.gz", host_target());
     let content = archive("cutwater 1.4.0");
     let sums = format!(
-        "{}  cutwater-1.4.0-x86_64-apple-darwin.tar.gz\n{}  {name}\n",
+        "{}  cutwater-1.4.0-another.tar.gz\n{}  {name}\n",
         sha256(b"another"),
         listed.map_or_else(|| sha256(&content), str::to_string)
     );
@@ -233,7 +233,6 @@ fn target_of_each_runner() {
     for (system, machine, target) in [
         ("Linux", "x86_64", "x86_64-unknown-linux-musl"),
         ("Linux", "aarch64", "aarch64-unknown-linux-musl"),
-        ("Darwin", "x86_64", "x86_64-apple-darwin"),
         ("Darwin", "arm64", "aarch64-apple-darwin"),
     ] {
         let output = job.run(
@@ -243,11 +242,16 @@ fn target_of_each_runner() {
         assert_success(&output);
         assert_eq!(stdout(&output).trim(), target);
     }
-    let output = job.run(
-        "cutwater_target",
-        &[("FAKE_SYSTEM", "Linux"), ("FAKE_MACHINE", "riscv64")],
-    );
-    assert_failure(&output, "no release for Linux on riscv64");
+    for (system, machine, problem) in [
+        ("Linux", "riscv64", "no release for Linux on riscv64"),
+        ("Darwin", "x86_64", "no binary for Macs on Intel"),
+    ] {
+        let output = job.run(
+            "cutwater_target",
+            &[("FAKE_SYSTEM", system), ("FAKE_MACHINE", machine)],
+        );
+        assert_failure(&output, problem);
+    }
 }
 
 #[test]
@@ -371,7 +375,6 @@ fn cosign_with_another_checksum_is_refused() {
     let file = match target.as_str() {
         "x86_64-unknown-linux-musl" => "cosign-linux-amd64",
         "aarch64-unknown-linux-musl" => "cosign-linux-arm64",
-        "x86_64-apple-darwin" => "cosign-darwin-amd64",
         _ => "cosign-darwin-arm64",
     };
     let mock = server
@@ -733,7 +736,6 @@ fn pinned_cosign_is_the_one_the_ci_image_carries() {
     let file = match target.as_str() {
         "x86_64-unknown-linux-musl" => "cosign-linux-amd64",
         "aarch64-unknown-linux-musl" => "cosign-linux-arm64",
-        "x86_64-apple-darwin" => "cosign-darwin-amd64",
         _ => "cosign-darwin-arm64",
     };
     let mock = server

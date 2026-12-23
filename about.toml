@@ -1,102 +1,7 @@
-# cargo-about configuration: `cargo run --locked -p xtask -- notices <dir>
-# <target>` writes the third-party notices that every release archive and npm
-# platform package carries, the crates' from this file and the template
-# about.hbs.
-
-# The licenses of the crates the executable links, in order of preference: of
-# a crate offered under several licenses, the notices carry the first one
-# listed here. deny.toml allows the same licenses, which xtask checks.
-accepted = [
-    "MIT",
-    "Apache-2.0",
-    "BSD-3-Clause",
-    "ISC",
-    "Unicode-3.0",
-    "Zlib",
-]
-# The release targets: a crate only another platform uses is not linked.
-targets = [
-    "x86_64-unknown-linux-musl",
-    "aarch64-unknown-linux-musl",
-    "x86_64-apple-darwin",
-    "aarch64-apple-darwin",
-]
-# Build scripts' dependencies and dev-dependencies are not part of the
-# executable. Procedural macros are not either, but cargo-about cannot tell
-# them apart, so their notices are carried too.
-ignore-build-dependencies = true
-ignore-dev-dependencies = true
-# xtask is never published nor shipped.
-private = { ignore = true }
-
-# Clarifications, for the crates whose license files cargo-about does not
-# match to their licenses, or that carry a license text it cannot find. Where
-# it finds no text, cargo-about writes the SPDX reference text instead of the
-# crate's own, which xtask refuses. Each names the file, or the section of it
-# between `start` and `end` (both included), that holds a license's text in
-# the crate, with the checksum of that text; a file that changes fails the
-# notices.
-
-# aws-lc-sys bundles AWS-LC, whose LICENSE lists the copyright notices of its
-# components and then the texts of their licenses. The ISC entry carries the
-# whole file, notices and texts; the others carry their license's section.
-# Of the third-party code compiled in, Fiat Cryptography ships its own MIT
-# license, and the Jitter Entropy library its own BSD-style license, with a
-# GPL alternative, in the headers of its sources: AWS-LC distributes it under
-# that BSD-style license, the BSD-3-Clause of its LICENSE, and its conditions
-# ask for this list of conditions and disclaimer in a binary's documentation.
-# s2n-bignum and the rest carry SPDX identifiers whose texts the LICENSE
-# entries hold.
-[aws-lc-sys.clarify]
-license = "ISC AND (Apache-2.0 OR ISC) AND Apache-2.0 AND MIT AND BSD-3-Clause AND (Apache-2.0 OR ISC OR MIT) AND (Apache-2.0 OR ISC OR MIT-0)"
-
-[[aws-lc-sys.clarify.files]]
-path = "LICENSE"
-license = "ISC"
-checksum = "728536b4160e051f86d7c9c388f704866b3d512cd7df97ac3516c65279523c4e"
-
-[[aws-lc-sys.clarify.files]]
-path = "LICENSE"
-license = "Apache-2.0"
-checksum = "13d5507b6f3b14c5efb81607e6ab274c14fc84bc856d213d63af16dec06336f0"
-start = "Apache License 2.0\n------------------\n"
-end = "limitations under the License."
-
-[[aws-lc-sys.clarify.files]]
-path = "LICENSE"
-license = "BSD-3-Clause"
-checksum = "636ab24d0ebae802ea87599d6ea0aa9466fff495c5be10be483860abba2f98c7"
-start = "BSD 3-Clause License\n--------------------\n"
-end = "SUCH DAMAGE."
-
-[[aws-lc-sys.clarify.files]]
-path = "aws-lc/third_party/fiat/LICENSE"
-license = "MIT"
-checksum = "43e358d7b6eb109d0f51f7b3a090fd82607965767c25fadee39e922475de2061"
-
-[[aws-lc-sys.clarify.files]]
-path = "aws-lc/third_party/jitterentropy/jitterentropy-library/jitterentropy.h"
-license = "BSD-3-Clause"
-checksum = "45168bda88c798d50089ae4907d6b47c562714ec57c7f1d76b892059da0b9635"
-start = "Copyright Stephan Mueller"
-end = "DAMAGE."
-
-# aws-lc-rs's LICENSE holds the Apache License and then the ISC license with
-# its copyright notice.
-[aws-lc-rs.clarify]
-license = "ISC AND (Apache-2.0 OR ISC)"
-
-[[aws-lc-rs.clarify.files]]
-path = "LICENSE"
-license = "ISC"
-checksum = "545bfe039977ebc637009eb455e17a65d5be6c2a5bfa342fd5ea3032024a48e1"
-start = "ISC license\n"
-
-[[aws-lc-rs.clarify.files]]
-path = "LICENSE"
-license = "Apache-2.0"
-checksum = "2387b3026bfb8ea128015e4fd5d19d0ef30cd72aa266847968940a37e11485d8"
-end = "END OF TERMS AND CONDITIONS"
+# What the third-party notices of the release archives and the npm platform
+# packages need to know about cutwater's dependencies alone. The shared CI
+# flow's component rust-archives writes the notices; its README says what this
+# file may hold.
 
 # chrono's LICENSE.txt states the copyright, then reproduces the MIT License
 # with its own copyright line, then the Apache License.
@@ -135,8 +40,8 @@ path = ".licenses/Ethiraric-MIT"
 license = "MIT"
 checksum = "90f4ea53f408858ba4886f57b8e3ceac876eefbb59c20f0844f0abbfa59e2749"
 
-# ryu's and sync_wrapper's Apache License files leave out the appendix on how
-# to apply the license, so cargo-about does not match them to it.
+# ryu's Apache License file leaves out the appendix on how to apply the
+# license, so cargo-about does not match it.
 [ryu.clarify]
 license = "Apache-2.0 OR BSL-1.0"
 
@@ -144,14 +49,6 @@ license = "Apache-2.0 OR BSL-1.0"
 path = "LICENSE-APACHE"
 license = "Apache-2.0"
 checksum = "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a"
-
-[sync_wrapper.clarify]
-license = "Apache-2.0"
-
-[[sync_wrapper.clarify.files]]
-path = "LICENSE"
-license = "Apache-2.0"
-checksum = "0d542e0c8804e39aa7f37eb00da5a762149dc682d7829451287e11b938e94594"
 
 # petname-macros publishes no license file; the repository's LICENSE, at the
 # commit it was published from, holds its license, the same file that petname
@@ -198,3 +95,10 @@ license = "Apache-2.0 OR MIT"
 path = "LICENSE-MIT"
 license = "MIT"
 checksum = "56da04ec9e925e3a953969482bb504ad86d4bd7453a99b6c48451e8a90273001"
+
+# http-link publishes its LICENSE as GitHub's MIT template with the copyright
+# line unfilled, and no source file of the crate holds a copyright line.
+[[shipped-template]]
+crate = "http-link"
+line = "Copyright (c) [year] [fullname]"
+reason = "http-link 1.0.1 publishes its LICENSE with the copyright line unfilled"

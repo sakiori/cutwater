@@ -2,30 +2,29 @@
 # sakiori-oss/ci, whose README describes the components included below and
 # the project settings they rely on.
 #
-# - A merge request pipeline checks the change: the flow's checks
-#   (formatting, Clippy, the tests with cargo-nextest, the minimum supported
-#   Rust version, cargo-deny, unused dependencies with cargo-shear, the
-#   crate's package, the workspace against the flow's Rust standard, the
-#   tool versions in mise.toml, the pipeline's scripts), the tests that
-#   publish to local npm and Cargo registries, Maven's release builds and
-#   deployments, the CI/CD component's steps with cosign, the tests against
-#   the oldest supported git, and the Linux release builds when the change
-#   can affect them. cutwater-check, of the CI/CD component, checks its
-#   changesets. A pipeline started by hand runs the same checks. `mise run`
-#   on a machine runs the Rust checks and the tests with the same commands
-#   (CONTRIBUTING.md).
-# - The release merge request's pipeline builds the four release targets and
-#   runs cutwater-goal, which checks the crate and the npm packages that the
+# - A merge request pipeline checks the change: the flow's checks (formatting,
+#   Clippy, the tests with cargo-nextest, the minimum supported Rust version,
+#   cargo-deny, unused dependencies with cargo-shear, the crate's package, the
+#   workspace against the flow's Rust standard, the tool versions in mise.toml,
+#   the pipeline's scripts), the tests that publish to local npm and Cargo
+#   registries, Maven's release builds and deployments, the CI/CD component's
+#   steps with cosign, the tests against the oldest supported git, and the
+#   flow's archives-linux, the Linux release archives, when the change can
+#   affect them. cutwater-check, of the CI/CD component, checks its changesets.
+#   A pipeline started by hand runs the same checks. `mise run` on a machine
+#   runs the Rust checks and the tests with the same commands (CONTRIBUTING.md).
+# - The release merge request's pipeline builds the release archives and runs
+#   cutwater-goal, which checks the crate and the npm packages that the
 #   release would publish.
-# - A pipeline of the default branch runs cutwater-mr, which keeps the
-#   release merge request, and cutwater-publish. In the push pipeline of a
-#   release commit, which `cutwater released` names in cutwater-released, the
-#   four targets are built, and cutwater-publish signs SHA256SUMS over their
-#   archives, publishes the crate, the npm packages and the archives, then
-#   tags the commit <version> and creates the GitLab Release. Any other
-#   default branch pipeline builds, signs and stages nothing, and its
-#   cutwater-publish only checks the releases: README.md, Commands, states
-#   the rule under `cutwater publish`.
+# - A pipeline of the default branch runs cutwater-mr, which keeps the release
+#   merge request, and cutwater-publish. In the push pipeline of a release
+#   commit, which `cutwater released` names in cutwater-released, archives-linux
+#   and archives-macos build the archives, and cutwater-publish signs SHA256SUMS
+#   over them, publishes the crate, the npm packages and the archives, then tags
+#   the commit <version> and creates the GitLab Release. Any other default
+#   branch pipeline builds, signs and stages nothing, and its cutwater-publish
+#   only checks the releases: README.md, Commands, states the rule under
+#   `cutwater publish`.
 # - A schedule of the default branch runs the flow's job advisories, so that
 #   a new RustSec advisory fails without a change.
 #
@@ -34,41 +33,38 @@
 # pipeline's commit: a release commit's code publishes itself, and the first
 # release has no earlier one to download. CONTRIBUTING.md, Releasing
 # cutwater, describes the project settings and the credentials this relies on.
-# The release jobs are this project's own: nothing the flow defines builds,
-# signs or publishes a release.
+# The flow's component rust-archives builds the archives, and cutwater's own
+# component signs and publishes them.
 #
-# The version of the flow pinned below pins the job image, which it names by
-# tag and digest, so that every job, the release jobs among them, runs the
-# image the version was cut with; the Rust release in it; and every tool the
-# jobs run that its list carries: Node.js and pnpm for the tests, and Rust
-# and cargo-about for the macOS builds, come from its tools component.
-# mise.toml states the versions of the list's tools that the checks need on a
-# machine, and moves with the flow. The project pins only what the flow has no
-# part in: the macOS virtual machine image and the JDK and Maven of the tests
-# in this file, the oldest git the tests run with and cargo-http-registry in
-# .gitlab/scripts, and Verdaccio with its dependencies in .gitlab/verdaccio.
+# The version of the flow pinned below pins the job image, which it names by tag
+# and digest, so that every job, the release jobs among them, runs the image the
+# version was cut with; the Rust release in it; and every tool the jobs run that
+# its list carries: Node.js and pnpm for the tests come from its tools
+# component. mise.toml states the versions of the list's tools that the checks
+# need on a machine, and moves with the flow. The project pins only what the
+# flow has no part in: the JDK and Maven of the tests in this file, the oldest
+# git the tests run with and cargo-http-registry in .gitlab/scripts, and
+# Verdaccio with its dependencies in .gitlab/verdaccio.
 #
-# The flow's pipeline component chooses each pipeline's runner: a pipeline
-# that GitLab runs for a protected ref, the default branch's and the release
-# merge request's where the project gives it protected runners, runs on the
-# group's runner tagged linux, which takes protected refs only, and clones a
-# fresh working copy for each job; the merge queue's other pipelines on the
-# one tagged linux-queue, and every other pipeline on the one tagged
-# linux-check. Apple's SDK may be used only on Apple hardware, so the macOS
-# targets build natively on the group's Apple silicon runner, tagged
-# sakiori-oss-macos, which takes jobs of protected refs only and runs each in
-# a disposable macOS virtual machine. npm's trusted publishing works only on
-# GitLab.com's shared runners, so cutwater-publish runs there.
+# The flow's pipeline component chooses each pipeline's runner: a pipeline that
+# GitLab runs for a protected ref, the default branch's and the release merge
+# request's where the project gives it protected runners, runs on the group's
+# runner tagged linux, which takes protected refs only, and clones a fresh
+# working copy for each job; the merge queue's other pipelines on the one tagged
+# linux-queue, and every other pipeline on the one tagged linux-check. The macOS
+# archives are built on the group's Apple silicon runner, tagged
+# sakiori-oss-macos, which takes jobs of protected refs only. npm's trusted
+# publishing works only on GitLab.com's shared runners, so cutwater-publish runs
+# there.
 #
 # The jobs that check a change and compile Rust compile through kache, the
 # compile cache of the group's Linux runners (.kache); the flow's README says
 # which pipelines read and write it. The jobs that build or publish a release
-# restore no cache of the runner's. They could read kache, but the Rust they
-# compile takes under a minute in the tool job and under two in each Linux
-# release build, xtask included, so they compile without it.
+# restore no cache of the runner's and compile without kache; the archives of
+# any other merge request, which only check the build, go through it.
 
 include:
-  - component: gitlab.com/sakiori-oss/ci/pipeline@0.14.0
+  - component: gitlab.com/sakiori-oss/ci/pipeline@0.15.0
     inputs:
       skip:
         # Merge request pipelines, the default branch's pushes and schedules,
@@ -80,14 +76,17 @@ include:
           when: never
         - if: $CI_COMMIT_BRANCH && $CI_COMMIT_BRANCH != $CI_DEFAULT_BRANCH && $CI_PIPELINE_SOURCE =~ /^(push|schedule)$/
           when: never
-  - component: gitlab.com/sakiori-oss/ci/rust@0.14.0
-  - component: gitlab.com/sakiori-oss/ci/rust-checks@0.14.0
+  - component: gitlab.com/sakiori-oss/ci/rust@0.15.0
+  - component: gitlab.com/sakiori-oss/ci/rust-checks@0.15.0
     inputs:
       # The tests run npm, pnpm and cargo, as the tool does for npm and Cargo
       # units.
       test-tools: [node, pnpm]
-  - component: gitlab.com/sakiori-oss/ci/ci-scripts@0.14.0
-  - component: gitlab.com/sakiori-oss/ci/tools@0.14.0
+  - component: gitlab.com/sakiori-oss/ci/ci-scripts@0.15.0
+  - component: gitlab.com/sakiori-oss/ci/tools@0.15.0
+  # The jobs archives-linux and archives-macos, which leave the release
+  # archives in dist/.
+  - component: gitlab.com/sakiori-oss/ci/rust-archives@0.15.0
   # The CI/CD component from the pipeline's own commit, as GitLab documents
   # for testing a component in its project: it is included exactly as other
   # projects include it, its inputs checked against its spec.
@@ -117,11 +116,6 @@ stages:
   - build
   - test
   - deploy
-
-variables:
-  # Cirrus Labs' macOS 26 base image with the Xcode Command Line Tools,
-  # gitlab-runner and Rosetta.
-  MACOS_IMAGE: ghcr.io/cirruslabs/macos-tahoe-base@sha256:4aaa751fa7538902d73c767f27a066fc87e83f183069da4e4b5022863abd4c77
 
 # Node.js, with npm, and pnpm of the flow's list, for the jobs of this
 # project whose tests run them.
@@ -274,15 +268,15 @@ cutwater-mr:
     - job: tool
 
 # The release merge request's check packs the platform packages with the
-# executables of the release builds, and npm with the flow's Node.js packs
-# them. The macOS builds exist in its pipeline only when the release branch
-# and the default branch are protected; without them, stage-npm.sh fails and
+# executables of the release archives, and npm with the flow's Node.js packs
+# them. archives-macos exists in its pipeline only when the release branch
+# and the default branch are protected; without it, stage-npm.sh fails and
 # says why.
 cutwater-goal:
   needs:
     - job: tool
-    - job: build-linux
-    - job: build-darwin
+    - job: archives-linux
+    - job: archives-macos
       optional: true
   variables:
     SAKIORI_CI_TOOLS: node
@@ -296,109 +290,12 @@ cutwater-publish:
   needs:
     - job: tool
     - job: cutwater-released
-    - job: build-linux
+    - job: archives-linux
       optional: true
-    - job: build-darwin
+    - job: archives-macos
       optional: true
   variables:
     SAKIORI_CI_TOOLS: node
   before_script:
     - !reference [.tools, before_script]
     - !reference [.cutwater-tool, before_script]
-
-# The release builds work only in the push pipeline of a commit that releases
-# cutwater, as cutwater-released says, and in the release merge request's
-# pipeline, which builds for cutwater-goal. They take the rule and the first
-# line of their script from the component's .cutwater-release: the rule
-# creates them in default branch pipelines only for a push that changes
-# the version manifest, which every release commit's push does, so that the
-# macOS runner starts no virtual machine for any other push, and the line
-# ends them at once when such a push releases nothing. A pipeline started by
-# hand or by the API never builds a release.
-
-# The release builds, by .gitlab/scripts/build-release.sh, with the
-# third-party notices that xtask writes with cargo-about and the toolchain's
-# rust-src component. The Linux targets are also built for a merge request
-# that can change the build, so that a release never meets a broken build for
-# the first time.
-.release-build:
-  stage: build
-  needs:
-    - job: cutwater-released
-      optional: true
-  interruptible: false
-  timeout: 1h
-  cache: []
-  artifacts:
-    paths:
-      - dist/
-    expire_in: 30 days
-
-# zig, cargo-zigbuild and cargo-about are the flow's image's, and so is its
-# Rust: the flow's rust component lets rustup download no other, so a
-# rust-toolchain.toml that names another release fails the build.
-build-linux:
-  extends: .release-build
-  rules:
-    - if: $CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_SOURCE_BRANCH_NAME == "cutwater/release" && $CI_MERGE_REQUEST_SOURCE_PROJECT_ID == $CI_PROJECT_ID && $CI_MERGE_REQUEST_PROJECT_ID == $CI_PROJECT_ID
-    - !reference [.cutwater-release, rules]
-    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
-      changes:
-        paths:
-          - Cargo.toml
-          - Cargo.lock
-          - rust-toolchain.toml
-          - src/**/*
-          - .gitlab/scripts/build-release.sh
-          - .gitlab-ci.yml
-          - about.toml
-          - about.hbs
-          - deny.toml
-          - xtask/**/*
-        compare_to: refs/heads/main
-  parallel:
-    matrix:
-      - TARGET:
-          - x86_64-unknown-linux-musl
-          - aarch64-unknown-linux-musl
-  script:
-    - !reference [.cutwater-release, script]
-    - rustup target add "$TARGET"
-    - rustup component add rust-src
-    - .gitlab/scripts/build-release.sh "$TARGET"
-
-# Each job runs in a virtual machine cloned from MACOS_IMAGE and deleted
-# after it. The flow's tools component installs rustup's installer that its
-# list pins, the list's Rust, which rust-toolchain.toml names, into the job's
-# directory, and cargo-about. The runner takes jobs of protected refs only:
-# the release commit's, and the release merge request's when the project lets
-# merge request pipelines between protected branches use protected runners.
-# Only Maintainers, the bot among them, push the protected release branch,
-# which cutwater-mr writes from the default branch.
-build-darwin:
-  extends: .release-build
-  image: $MACOS_IMAGE
-  tags:
-    - sakiori-oss-macos
-  rules:
-    - if: $CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_SOURCE_BRANCH_NAME == "cutwater/release" && $CI_MERGE_REQUEST_SOURCE_PROJECT_ID == $CI_PROJECT_ID && $CI_MERGE_REQUEST_PROJECT_ID == $CI_PROJECT_ID && $CI_MERGE_REQUEST_SOURCE_BRANCH_PROTECTED == "true" && $CI_MERGE_REQUEST_TARGET_BRANCH_PROTECTED == "true"
-    - !reference [.cutwater-release, rules]
-  variables:
-    RUSTUP_HOME: $CI_PROJECT_DIR/.rustup
-    SAKIORI_CI_TOOLS: rust cargo-about
-  parallel:
-    matrix:
-      - TARGET:
-          - aarch64-apple-darwin
-          - x86_64-apple-darwin
-  script:
-    - |
-      case "${CI_COMMIT_REF_PROTECTED:-}-${CI_MERGE_REQUEST_SOURCE_BRANCH_PROTECTED:-}-${CI_MERGE_REQUEST_TARGET_BRANCH_PROTECTED:-}" in
-        true-*-* | *-true-true) ;;
-        *) echo "the macOS builds run only for protected refs" >&2; exit 1 ;;
-      esac
-    - !reference [.cutwater-release, script]
-    - !reference [.tools, before_script]
-    - rustup target add "$TARGET"
-    - rustup component add rust-src
-    - .gitlab/scripts/build-release.sh "$TARGET"

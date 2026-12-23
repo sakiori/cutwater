@@ -1,14 +1,14 @@
-//! The scripts of cutwater's own pipeline that decide what a pipeline
-//! stages for publication: .gitlab/scripts/stage-npm.sh, run with `sh` in a
-//! copy of the repository's layout, with a stand-in for `cutwater released`.
+//! What cutwater's own npm packages are made of. The script that stages them
+//! for publication, .gitlab/scripts/stage-npm.sh, is run with `sh` in a copy
+//! of the repository's layout, with a stand-in for `cutwater released`; the
+//! launcher of the package `cutwater` with Node.js as on each platform.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-const TARGETS: [(&str, &str); 4] = [
+const TARGETS: [(&str, &str); 3] = [
     ("x86_64-unknown-linux-musl", "linux-x64"),
     ("aarch64-unknown-linux-musl", "linux-arm64"),
-    ("x86_64-apple-darwin", "darwin-x64"),
     ("aarch64-apple-darwin", "darwin-arm64"),
 ];
 
@@ -164,4 +164,54 @@ fn release_merge_request_stages_every_platform_package() {
         );
     }
     assert!(layout.root().join("npm/cutwater/LICENSE").exists());
+}
+
+/// What the launcher says on a platform without an installed platform
+/// package, as Node.js names the platform.
+fn launch(platform: &str, arch: &str) -> Output {
+    let dir = tempfile::tempdir().unwrap();
+    let pretend = dir.path().join("platform.js");
+    std::fs::write(
+        &pretend,
+        format!(
+            "Object.defineProperty(process, \"platform\", {{ value: \"{platform}\" }});\n\
+             Object.defineProperty(process, \"arch\", {{ value: \"{arch}\" }});\n"
+        ),
+    )
+    .unwrap();
+    Command::new("node")
+        .arg("--require")
+        .arg(&pretend)
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("npm/cutwater/bin/cutwater.js"))
+        .arg("--version")
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn launcher_names_what_a_machine_lacks() {
+    for (platform, arch, message) in [
+        (
+            "darwin",
+            "x64",
+            "cutwater has no binary for Macs on Intel; `cargo install --locked cutwater` builds one.",
+        ),
+        (
+            "win32",
+            "x64",
+            "cutwater has no executable for win32 x64; it runs on darwin arm64, linux arm64, \
+             linux x64.",
+        ),
+        (
+            "darwin",
+            "arm64",
+            "@sakiori/cutwater-bin-darwin-arm64 is not installed, which holds cutwater for \
+             darwin arm64.",
+        ),
+    ] {
+        let output = launch(platform, arch);
+        let stderr = text(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "{stderr}");
+        assert!(stderr.starts_with(message), "{stderr}");
+    }
 }
