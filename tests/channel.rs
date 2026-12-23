@@ -1011,13 +1011,16 @@ impl Fork {
         commit
     }
 
-    /// Takes the tip of `atlas` in on a branch, with a fix of the project's
-    /// own there, while a change lands on the default branch, and then
-    /// lands the branch by a merge of the two.
+    /// Takes the tip of `atlas` in on a branch, as a tool does that writes the
+    /// base file in a commit of its own, with a fix of the project's own
+    /// there, while a change lands on the default branch, and then lands the
+    /// branch by a merge of the two.
     fn take(&self, base: &str, subject: &str) {
         self.git(&["checkout", "--quiet", "-b", "update"]);
         self.git(&["merge", "--quiet", "--no-ff", "-m", "Merge atlas", "atlas"]);
         self.0.origin.write(".cutwater/upstream.toml", base);
+        self.0.land("sync(atlas): record atlas");
+        self.0.origin.write("fix.txt", subject);
         self.0.land(subject);
         self.git(&["checkout", "--quiet", "main"]);
         self.0.land(&format!("feat: beside \"{subject}\""));
@@ -1253,6 +1256,40 @@ fn an_update_that_the_base_file_does_not_name_is_a_warning() {
         .stderr(warning());
 }
 
+/// A commit that writes the base file alone says what the line above the
+/// changes says; one that changes something else as well is a change, as
+/// is one that changes another file of the same name.
+#[test]
+fn notes_leave_out_the_commits_of_the_base_file_alone() {
+    let mut fork = Fork::released();
+    let release = fork.git(&["rev-parse", "atlas"]);
+    let base = upstream("0.1.13", &release);
+    let file = ".cutwater/upstream.toml";
+    fork.0.origin.write(file, &format!("# By hand.\n{base}"));
+    fork.0.land("chore: a comment");
+    let second = "v0.1.14-nightly.20260902.1";
+    fork.0.tag(second, false);
+    fork.0.origin.write(file, &base);
+    fork.0.origin.write("search.txt", "search\n");
+    fork.0.land("feat: search, and no comment");
+    fork.0.origin.write("packages/upstream.toml", &base);
+    fork.0.land("feat: a file of the same name");
+    let third = "v0.1.14-nightly.20260903.1";
+    fork.0.tag(third, false);
+    assert_eq!(
+        fork.notes(second),
+        format!("The project changed nothing of its own since {FIRST}.\n")
+    );
+    assert_eq!(
+        fork.notes(third),
+        format!(
+            "Changes since {second}:\n\n\
+             - feat: a file of the same name\n\
+             - feat: search, and no comment\n"
+        )
+    );
+}
+
 /// The base file goes back to the state before, and the upstream's commits
 /// stay in the history.
 #[test]
@@ -1292,7 +1329,7 @@ fn notes_say_what_a_release_contains_where_the_one_before_does_not() {
         .success()
         .stdout(
             "Contains atlas `v0.1.13`.\n\n\
-             Changes since v0.1.14-nightly.20260902.1:\n\n- Update atlas to v0.1.13\n",
+             The project changed nothing of its own since v0.1.14-nightly.20260902.1.\n",
         )
         .stderr("");
 }

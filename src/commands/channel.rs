@@ -668,7 +668,7 @@ fn notes(git: &Git, config: &Config, given: Option<&str>) -> Result<ExitCode> {
     }
     let upstreams = upstream_commits(git, channel, &upstream, commit, previous)?;
     warn_of_unnamed_update(git, channel, &upstream, commit, previous, &upstreams)?;
-    let changes = changes(git, commit, previous, &upstreams)?;
+    let changes = changes(git, &channel.base, commit, previous, &upstreams)?;
     if changes.is_empty() {
         crate::outln!(
             "The project changed nothing of its own since {}.",
@@ -826,23 +826,46 @@ fn warn_of_unnamed_update(
 
 /// The subjects of the project's own commits that `commit` has and
 /// `previous` does not, newest first, without those that `upstreams`
-/// contain. A merge says nothing that the commits it brings in do not say.
+/// contain. A merge says nothing that the commits it brings in do not say,
+/// and a commit that changes the base file `base` alone nothing that the line
+/// of the update does not.
 fn changes(
     git: &Git,
+    base: &str,
     commit: &str,
     previous: &Release,
     upstreams: &BTreeSet<String>,
 ) -> Result<Vec<String>> {
-    let mut args = vec![
-        "log",
-        "--no-merges",
-        "--topo-order",
-        "--no-show-signature",
-        "--format=%s",
-        commit,
-        "--not",
-        &previous.commit,
-    ];
-    args.extend(upstreams.iter().map(String::as_str));
-    Ok(git.run(&args)?.lines().map(str::to_string).collect())
+    let log = |format: &str, paths: &[&str]| {
+        let mut args = vec![
+            "log",
+            "--no-merges",
+            "--full-history",
+            "--topo-order",
+            "--no-show-signature",
+            format,
+            commit,
+            "--not",
+            &previous.commit,
+        ];
+        args.extend(upstreams.iter().map(String::as_str));
+        args.push("--");
+        args.extend(paths);
+        git.run(&args)
+    };
+    let write = log("--format=%H", &[&format!(":(top,literal){base}")])?;
+    let mut write: BTreeSet<&str> = write.lines().collect();
+    let others = log(
+        "--format=%H",
+        &[":(top)", &format!(":(top,exclude,literal){base}")],
+    )?;
+    for other in others.lines() {
+        write.remove(other);
+    }
+    Ok(log("--format=%H %s", &[])?
+        .lines()
+        .filter_map(|line| line.split_once(' '))
+        .filter(|(id, _)| !write.contains(id))
+        .map(|(_, subject)| subject.to_string())
+        .collect())
 }
