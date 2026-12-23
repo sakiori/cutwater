@@ -1,5 +1,44 @@
 # cutwater
 
+## 0.5.0
+
+### Minor Changes
+
+- **Breaking:** `cutwater publish` and `cutwater released` no longer find a release that lies before the version manifest took its present form. cutwater 0.4.0 changed the entries of `.cutwater/versions.toml` from `api = "1.4.2"` to `api = { version = "1.4.2", tag = "api-v1.4.2" }`, and it found the releases made before that change by the tags the entries record. Now a unit's release commit comes from the history of its entry alone.
+
+  Nothing changes for a project in which every unit has been released since its manifest was converted, or whose manifest never had the old form and could always be read.
+
+  A project that still has bare versions in `.cutwater/versions.toml` sees every command that reads the file stop at the first of those lines. Take 0.4.0 first, by the steps in its changelog, release every unit once, then raise cutwater further.
+
+  A project that converted the manifest and has not released every unit since sees `publish` and `released` fail with `cannot tell the release commit of <units>`. No release of any unit is published until then, and the release merge request does not say so before it is merged. So release every unit with the version of cutwater you have before you raise it. If you meet the message after raising it, add one changeset that names all these units, and with them every unit whose release the failure stopped: running the jobs of that release again cannot finish it. Then merge the release merge request, which the pipeline keeps up to date as before; its pipeline publishes as usual.
+
+  A manifest that one commit broke and a later one restored stops nothing, as before, where the entries are the same on both sides. Where an entry differs, `publish` and `released` fail with the same message.
+- **Breaking:** cutwater no longer ships a binary for Macs on Intel. The release has no archive `cutwater-<version>-x86_64-apple-darwin.tar.gz`, and the npm package `cutwater` no longer installs `@sakiori/cutwater-bin-darwin-x64`, whose published versions stay on npm. On such a Mac, `cargo install --locked cutwater` builds an executable from the crate. The npm package says so when it is started there, and so do the jobs of the CI/CD component on such a runner. A Mac with Apple silicon whose Node.js is built for Intel needs one built for arm64.
+
+  The Linux executables no longer hold paths of the machine that built them.
+- New: channels, releases that a schedule makes of the default branch as it is, such as nightly builds, without changesets. A `[[channel]]` in `.cutwater/config.toml` names a file that says what the code contains of the upstream and a tag template, such as `v{base}-nightly.{date}.{n}`. `cutwater channel tag` computes the next version and creates its tag through GitLab, and `next`, `check`, `version` and `notes` serve the monitoring and the pipeline of the tag. The README describes them under _Channels_.
+
+  `cutwater publish` checks the scopes of the bot's token before it publishes anything, and fails where GitLab hides the project's releases from the token, which it took for a project without releases before.
+- `cutwater publish` now releases a commit only in that commit's own push pipeline on the default branch, the pipeline in which `cutwater-released` reports `true` and the project's jobs build the files of a release. Until now it looked at the branch alone. When the release commit's pipeline had failed before the publication, a scheduled pipeline on the same commit, or one started by hand or by the API, ran `publish` as a release: it could publish npm packages without the files that the build jobs make, and it tagged and announced a unit without a registry and without `assets` although nothing had been built. A job of a later commit's pipeline that checked out the release commit did the same.
+
+  In every other pipeline of the default branch, `publish` now does on the release commit what it does on a later one: it changes nothing and checks the releases. It fails when a version is missing from its registry, or the release of a unit without a registry is incomplete, and warns when a published version has no tag or no GitLab release yet. Either way it names the push pipeline to repair, also where a newer pipeline of another kind exists on the commit. Running a job of the push pipeline again still publishes, and outside GitLab CI nothing changes.
+
+  Where no pipeline can complete a release, the message says so instead of naming a job to run again: GitLab has no push pipeline of the release commit, or one without jobs, as after `[skip ci]` or with an invalid `.gitlab-ci.yml`. It then says to add a changeset for the unit and for every unpublished unit released since that depends on it, directly or not, which would otherwise wait for the missing version for ever. Where a unit was not published because it waits for an earlier release, the message names the push pipeline of that release's commit and gives the same advice for the case that this pipeline cannot publish it.
+
+  `cutwater released` follows the same rule: in GitLab CI it names units in the push pipeline of the default branch alone, when that pipeline's commit is checked out, and elsewhere prints none, with the reason on standard error.
+
+  What to change, if your project relied on the old behaviour:
+
+  - You finished a failed release by starting a new pipeline on the release commit: run the jobs of its push pipeline again instead, the build jobs first where their artifacts have expired. If that pipeline does not exist, has no jobs, or cannot succeed with the configuration of its commit, add a changeset for the unit and for every unpublished unit released since that depends on it, directly or not; their next releases take the place of the unfinished ones.
+  - You run `cutwater publish` in a child pipeline, or in one that a schedule, a trigger or the API starts, or after checking out another commit than the pipeline's: move the job to the push pipeline of the release commit, as the CI/CD component has it. Elsewhere it no longer publishes.
+  - You call `cutwater released` in another pipeline, such as the release merge request's, to learn the version: read it from `.cutwater/versions.toml` there.
+  - You test `CI_PIPELINE_SOURCE` beside `cutwater released` in a script of your own: the test is no longer needed.
+
+### Patch Changes
+
+- `publish --dry-run` names each file that it would upload, `SHA256SUMS` and its signature included. The README says that one changeset for any member of a fixed group satisfies `check`, and its example of two tools released together leaves tests and Markdown without a changeset and points tagged runners to `publish-tags`; and it says how `cutwater-goal` gets the token of a private npm registry where `npm.token-variable` is set.
+- `cutwater version` and `cutwater publish` read the release headings of Keep a Changelog, such as `## [1.2.3](<url>) - 2026-12-23`: in a changelog that has them, the new entry goes before the newest release, after the introduction and the `Unreleased` section, instead of above the introduction, and the release notes hold that entry alone.
+
 ## 0.4.0
 
 ### Minor Changes
