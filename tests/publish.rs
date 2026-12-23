@@ -1632,35 +1632,44 @@ fn job_started(ago: u64, offset: bool) -> String {
 }
 
 /// The wait for the registries ends five minutes before the job's timeout,
-/// whatever `publish.registry-timeout` allows, also on an instance that
-/// writes the job's start with its time zone's offset.
+/// whatever `publish.registry-timeout` allows.
 #[test]
 fn wait_for_the_registries_ends_before_the_job_s_timeout() {
-    for offset in [false, true] {
-        let (repo, _, _) = workspace_with(
-            "[npm]\ndiscover = true\ntag = \"{unit}-v{version}\"\n\n[publish]\nregistry-timeout = 600\n",
-        );
-        let registry = Registry::new(&[("core", &["1.0.0"]), ("api", &["1.4.2"])]);
-        registry.unlisted("core");
-        let mut gitlab = GitLab::new();
-        gitlab.no_tag("core-v2.0.0");
-        gitlab.no_tag("api-v1.4.3");
-        gitlab.releases();
+    wait_ends_before_the_job_s_timeout(false);
+}
 
-        // Of the job's timeout, five minutes and five seconds are left.
-        publish(&repo, &gitlab, &registry)
-            .env("CI_JOB_STARTED_AT", job_started(3295, offset))
-            .env("CI_JOB_TIMEOUT", "3600")
-            .timeout(std::time::Duration::from_secs(120))
-            .assert()
-            .code(2)
-            .stdout(contains("Published `core` 2.0.0"))
-            .stderr(contains(
-                "does not list `core` 2.0.0 five minutes before the job's timeout, where the \
-                 wait ends to leave time for the tags; run the job again once the registry \
-                 lists it, or raise the job's timeout, the component's input `publish-timeout`",
-            ));
-    }
+/// So it does on an instance that writes the job's start with its time
+/// zone's offset.
+#[test]
+fn wait_for_the_registries_ends_before_the_timeout_of_a_start_with_an_offset() {
+    wait_ends_before_the_job_s_timeout(true);
+}
+
+fn wait_ends_before_the_job_s_timeout(offset: bool) {
+    let (repo, _, _) = workspace_with(
+        "[npm]\ndiscover = true\ntag = \"{unit}-v{version}\"\n\n[publish]\nregistry-timeout = 600\n",
+    );
+    let registry = Registry::new(&[("core", &["1.0.0"]), ("api", &["1.4.2"])]);
+    registry.unlisted("core");
+    let mut gitlab = GitLab::new();
+    gitlab.no_tag("core-v2.0.0");
+    gitlab.no_tag("api-v1.4.3");
+    gitlab.releases();
+
+    // Of the job's timeout, five minutes and fifteen seconds are left: the
+    // fifteen are what a busy machine has to begin the publication in.
+    publish(&repo, &gitlab, &registry)
+        .env("CI_JOB_STARTED_AT", job_started(3285, offset))
+        .env("CI_JOB_TIMEOUT", "3600")
+        .timeout(std::time::Duration::from_secs(120))
+        .assert()
+        .code(2)
+        .stdout(contains("Published `core` 2.0.0"))
+        .stderr(contains(
+            "does not list `core` 2.0.0 five minutes before the job's timeout, where the \
+             wait ends to leave time for the tags; run the job again once the registry \
+             lists it, or raise the job's timeout, the component's input `publish-timeout`",
+        ));
 }
 
 /// No publication begins in the last five minutes of the job's timeout,

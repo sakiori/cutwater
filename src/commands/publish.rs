@@ -2065,9 +2065,15 @@ impl<'r> Run<'r> {
             let package = &unit.registry_name;
             let version = self.released[member].version.clone();
             let url = forge.package_file_url(package, &version, &asset.name);
+            let into = format!("to the generic package `{package}` {version}");
             let state = if asset.present {
                 AssetState::Present
             } else if self.dry_run {
+                let what = match &asset.source {
+                    Source::Built(path) => path,
+                    Source::Written(_) | Source::Held => &asset.name,
+                };
+                output.say(&format!("Would upload {what} {into}."))?;
                 AssetState::WouldUpload
             } else {
                 let (what, content) = match &asset.source {
@@ -2086,9 +2092,7 @@ impl<'r> Run<'r> {
                     ),
                 };
                 forge.upload_package_file(package, &version, &asset.name, &content)?;
-                output.say(&format!(
-                    "Uploaded {what} to the generic package `{package}` {version}."
-                ))?;
+                output.say(&format!("Uploaded {what} {into}."))?;
                 AssetState::Uploaded
             };
             links.push(ReleaseLink {

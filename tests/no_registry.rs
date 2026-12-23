@@ -1320,10 +1320,14 @@ fn incomplete_release_built_to_other_bytes_keeps_its_files() {
 #[test]
 fn fixed_group_of_tools_under_one_tag() {
     let config = "[[unit]]\nname = \"kvm\"\npath = \"cmd/kvm\"\nadapter = \"none\"\n\
-                  built-from = [\"/internal/\", \"/go.mod\", \"/go.sum\"]\n\
+                  shipped = [\"!*_test.go\", \"!testdata/\", \"!*.md\"]\n\
+                  built-from = [\"/internal/\", \"/go.mod\", \"/go.sum\", \"!*_test.go\", \
+                  \"!testdata/\", \"!*.md\"]\n\
                   assets = [\"dist/kvm-*\"]\n\n\
                   [[unit]]\nname = \"keenetic\"\npath = \"cmd/keenetic\"\nadapter = \"none\"\n\
-                  built-from = [\"/internal/\", \"/go.mod\", \"/go.sum\"]\n\
+                  shipped = [\"!*_test.go\", \"!testdata/\", \"!*.md\"]\n\
+                  built-from = [\"/internal/\", \"/go.mod\", \"/go.sum\", \"!*_test.go\", \
+                  \"!testdata/\", \"!*.md\"]\n\
                   assets = [\"dist/keenetic-*\"]\n\n\
                   [[group]]\nname = \"tools\"\nunits = [\"kvm\", \"keenetic\"]\n";
     let repo = Repo::with(
@@ -1364,6 +1368,24 @@ fn fixed_group_of_tools_under_one_tag() {
     check(&repo, "third").success();
     repo.git(&["checkout", "--quiet", "main"]);
     repo.git(&["merge", "--quiet", "--ff-only", "third"]);
+
+    // Tests and Markdown, of a tool or of the shared code, change neither.
+    repo.git(&["checkout", "--quiet", "-b", "tests"]);
+    for file in [
+        "cmd/kvm/main_test.go",
+        "cmd/kvm/README.md",
+        "internal/router/router_test.go",
+        "internal/router/testdata/reply.txt",
+    ] {
+        repo.write(file, "test\n");
+    }
+    repo.commit("Test the tools");
+    repo.cutwater()
+        .args(["check", "--base", "main"])
+        .assert()
+        .success()
+        .stdout(contains("No unit's files changed."));
+    repo.git(&["checkout", "--quiet", "main"]);
 
     // A change to the shared code changes both tools.
     repo.git(&["checkout", "--quiet", "-b", "shared"]);

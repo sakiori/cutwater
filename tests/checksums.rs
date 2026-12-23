@@ -726,6 +726,27 @@ fn dry_run_needs_no_token_and_signs_nothing() {
     assert_eq!(record["assets"][3]["state"], "would-upload");
     assert!(record["assets"][3]["sha256"].is_null());
 
+    // Without `--json`, the text names every file it would upload.
+    let assert = publish_signed(&repo, &gitlab, &registry)
+        .arg("--dry-run")
+        .assert()
+        .success();
+    let said = String::from_utf8(assert.get_output().stdout.clone()).unwrap();
+    let uploads: Vec<&str> = said
+        .lines()
+        .filter(|line| line.starts_with("Would upload "))
+        .collect();
+    assert_eq!(
+        uploads,
+        [LINUX.0, MACOS.0]
+            .map(|name| format!("dist/{name}"))
+            .into_iter()
+            .chain([SUMS, BUNDLE].map(String::from))
+            .map(|what| format!("Would upload {what} to the generic package `cli` 1.0.0."))
+            .collect::<Vec<_>>()
+    );
+    assert!(!said.contains("Uploaded "));
+
     publish(&repo, &gitlab, &registry)
         .args(["--dry-run", "--sign-with", "no-such-cosign"])
         .assert()
