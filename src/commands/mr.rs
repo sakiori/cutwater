@@ -313,7 +313,7 @@ fn holds_release(
 /// followed by its first parents. Fetches the branch, in a shallow clone
 /// only as deep as the missing commits reach, then each commit the branch
 /// no longer leads to.
-fn fetch(git: &Git, branch: &str, commits: &[&str]) -> Result<()> {
+pub(super) fn fetch(git: &Git, branch: &str, commits: &[&str]) -> Result<()> {
     let mut missing = Vec::new();
     for (index, commit) in commits.iter().enumerate() {
         if git.commit(commit)?.is_none() {

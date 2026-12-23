@@ -2,6 +2,7 @@
 
 pub mod add;
 mod base;
+pub mod channel;
 pub mod check;
 pub mod goal;
 pub mod init;

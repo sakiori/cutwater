@@ -1,8 +1,9 @@
-//! The forge: what `mr` and `publish` need from the service that hosts the
-//! repository, its branches, merge requests, pipelines, tags, releases and
-//! package registry. GitLab is the only implementation; the interface keeps
+//! The forge: what `mr`, `publish` and `channel` need from the service that
+//! hosts the repository, its branches, merge requests, pipelines, tags,
+//! releases and package registry. GitLab is the only implementation; the interface keeps
 //! the commands independent of it.
 
+pub mod access;
 pub mod gitlab;
 
 use anyhow::Result;
@@ -200,7 +201,7 @@ pub struct NewRelease<'a> {
     pub links: &'a [ReleaseLink],
 }
 
-/// The operations `mr` and `publish` perform on the forge.
+/// The operations `mr`, `publish` and `channel` perform on the forge.
 pub trait Forge {
     /// How the project merges merge requests.
     fn merge_settings(&self) -> Result<MergeSettings>;
@@ -235,6 +236,9 @@ pub trait Forge {
     /// The account of the token.
     fn bot(&self) -> Result<Bot>;
 
+    /// The scopes of the bot's token; `None` when GitLab does not tell them.
+    fn token_scopes(&self) -> Result<Option<Vec<String>>>;
+
     /// The access level of a user in the project, inherited ones included;
     /// 0 when the user is no member.
     fn access_level(&self, user: u64) -> Result<u32>;
@@ -253,7 +257,15 @@ pub trait Forge {
     /// The commit a tag points at, `None` when the tag does not exist.
     fn tag(&self, name: &str) -> Result<Option<String>>;
 
-    /// The release of a tag, `None` when it does not exist.
+    /// Creates the annotated tag `name` of `commit` with `message`.
+    fn create_tag(&self, name: &str, commit: &str, message: &str) -> Result<()>;
+
+    /// The newest pipeline of the tag `tag`, whatever started it.
+    fn tag_pipeline(&self, tag: &str) -> Result<Option<Pipeline>>;
+
+    /// The release of a tag, `None` when it does not exist. Fails where the
+    /// project hides its releases from the token, which GitLab answers as if
+    /// there were none.
     fn release(&self, tag: &str) -> Result<Option<Release>>;
 
     /// The newest pipeline of `commit` that a push to `branch` started;

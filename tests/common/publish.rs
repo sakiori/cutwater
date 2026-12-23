@@ -56,7 +56,43 @@ impl GitLab {
             .create();
         let mut gitlab = GitLab { server };
         gitlab.get("/api/v4/projects/7/protected_tags", protected);
+        gitlab.unless_told(
+            "/api/v4/personal_access_tokens/self".into(),
+            200,
+            r#"{"id": 5, "scopes": ["api"]}"#,
+        );
+        gitlab.unless_told("/api/v4/projects/7/releases".into(), 200, "[]");
         gitlab
+    }
+
+    /// An answer that a later mock of the test replaces: mockito prefers a
+    /// mock that still expects a request to one that expects none.
+    fn unless_told(&mut self, path: Matcher, status: usize, body: &str) {
+        self.server
+            .mock("GET", path)
+            .match_query(Matcher::Any)
+            .with_status(status)
+            .with_body(body)
+            .expect(0)
+            .create();
+    }
+
+    /// The bot's token has the scopes `scopes`, a JSON list.
+    pub fn scopes(&mut self, scopes: &str) -> Mock {
+        self.get(
+            "/api/v4/personal_access_tokens/self",
+            &format!(r#"{{"id": 5, "scopes": {scopes}}}"#),
+        )
+    }
+
+    /// GitLab fails to answer a request for `path`.
+    pub fn broken(&mut self, path: &str) -> Mock {
+        self.server
+            .mock("GET", path)
+            .match_query(Matcher::Any)
+            .with_status(500)
+            .with_body(r#"{"message": "500 Internal Server Error"}"#)
+            .create()
     }
 
     pub fn get(&mut self, path: &str, body: &str) -> Mock {
@@ -233,6 +269,59 @@ impl GitLab {
                     .create()
             })
             .collect()
+    }
+
+    /// GitLab knows the CI job token `token`, which it takes in a header of
+    /// its own.
+    pub fn job_token(&mut self, token: &str) -> Mock {
+        self.server
+            .mock("GET", "/api/v4/job")
+            .match_query(Matcher::Any)
+            .match_header("job-token", token)
+            .with_body(r#"{"id": 9}"#)
+            .create()
+    }
+
+    /// The newest pipeline of the tag `tag` has the status `status`.
+    pub fn tag_pipeline(&mut self, tag: &str, status: &str) -> Mock {
+        self.tag_pipelines(
+            tag,
+            &format!(
+                r#"[{{"id": 41, "status": "{status}", "web_url": "https://gitlab.example/acme/p/-/pipelines/41"}}]"#
+            ),
+        )
+    }
+
+    /// No pipeline ran for the tag `tag`.
+    pub fn no_tag_pipeline(&mut self, tag: &str) -> Mock {
+        self.tag_pipelines(tag, "[]")
+    }
+
+    fn tag_pipelines(&mut self, tag: &str, body: &str) -> Mock {
+        self.server
+            .mock("GET", "/api/v4/projects/7/pipelines")
+            .match_query(Matcher::UrlEncoded("ref".into(), tag.into()))
+            .with_body(body)
+            .create()
+    }
+
+    /// GitLab refuses to create any tag.
+    pub fn refuses_tags(&mut self) -> Mock {
+        self.server
+            .mock("POST", "/api/v4/projects/7/repository/tags")
+            .match_query(Matcher::Any)
+            .with_status(400)
+            .with_body(r#"{"message": "refused"}"#)
+            .create()
+    }
+
+    /// No tag has a release but those given one from here on.
+    pub fn no_releases(&mut self) {
+        self.unless_told(
+            Matcher::Regex("^/api/v4/projects/7/releases/".into()),
+            404,
+            r#"{"message": "404 Not Found"}"#,
+        );
     }
 
     pub fn url(&self) -> String {

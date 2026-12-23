@@ -5,7 +5,8 @@
 use anyhow::{Result, bail};
 
 use super::Repository;
-use crate::git::Git;
+use crate::ci::variable;
+use crate::git::{self, Git};
 use crate::manifest::{MANIFEST_FILE, Manifest};
 
 /// The merge request's diff base.
@@ -26,12 +27,6 @@ impl Base {
     /// pipeline, the target branch commit the pipeline merged onto; else the
     /// merge base of the merge request's diff base with HEAD.
     pub fn resolve(git: &Git, flag: Option<&str>) -> Result<Base> {
-        let variable = |name: &str| {
-            std::env::var(name)
-                .ok()
-                .map(|value| value.trim().to_string())
-                .filter(|value| !value.is_empty())
-        };
         if let Some(rev) = flag {
             return merge_base(git, rev, "--base");
         }
@@ -111,8 +106,7 @@ fn merge_base(git: &Git, rev: &str, source: &str) -> Result<Base> {
     let Some(commit) = git.commit(rev)? else {
         // Only a full commit name can be missing from a shallow clone; any
         // other revision is one the repository does not have.
-        let full_name = matches!(rev.len(), 40 | 64) && rev.bytes().all(|b| b.is_ascii_hexdigit());
-        if !full_name {
+        if !git::is_full_name(rev) {
             bail!(
                 "`{rev}` ({source}) names no commit of this repository; pass a commit, branch or \
                  tag"

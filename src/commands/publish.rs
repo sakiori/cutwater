@@ -26,22 +26,14 @@ use crate::assets::{self, Asset, AssetPattern, CHECKSUMS, SIGNATURE};
 use crate::changelog;
 use crate::cli::PublishArgs;
 use crate::config::{CONFIG_FILE, Config};
+use crate::forge::access::{TagRight, TagRights};
 use crate::forge::gitlab::{BotCommand, Connection, GitLab};
-use crate::forge::{CreateAccess, Forge, NewRelease, PackageFile, Release, ReleaseLink};
+use crate::forge::{Forge, NewRelease, PackageFile, Release, ReleaseLink};
 use crate::manifest::{MANIFEST_FILE, Manifest};
 use crate::plan;
 use crate::release_commit::{self, Told};
 use crate::signature::Signer;
 use crate::units;
-
-/// The access level that creating tags and releases needs.
-const DEVELOPER: u32 = 30;
-/// The highest role of a member, which a group share or a group membership
-/// can give.
-const OWNER: u32 = 50;
-/// The access level of a protected tag rule for the instance's
-/// administrators.
-const ADMINISTRATOR: u32 = 60;
 
 /// How long `publish` waits between two questions to a registry.
 const POLL_INTERVAL: Duration = Duration::from_secs(5);
@@ -2413,93 +2405,26 @@ impl<'r> Run<'r> {
     /// Fails when the bot may not create a tag it is about to create, or
     /// releases at all.
     fn check_access(&mut self, forge: &dyn Forge, open: &[usize]) -> Result<()> {
-        let bot = forge.bot()?;
-        let level = forge.access_level(bot.id)?;
-        if level < DEVELOPER && !bot.admin {
-            self.fail(
-                Severity::Violation,
-                format!(
-                    "the bot `{}` has the access level {} ({}) in the project, but creating tags, \
-                     releases and packages needs Developer (30) or higher",
-                    bot.username,
-                    level,
-                    level_name(level)
-                ),
-            );
-            return Ok(());
-        }
-        // A release of a protected tag needs the right to create the tag,
-        // also where the tag exists.
-        let tags: Vec<(String, bool)> = open
-            .iter()
-            .map(|&owner| {
-                let owner = &self.owners[owner];
-                (owner.tag.clone(), owner.tagged.is_some())
-            })
-            .collect();
-        let protected = forge.protected_tags()?;
-        let mut grants = GroupGrants::default();
-        for (tag, exists) in tags {
-            let rules: Vec<_> = protected
-                .iter()
-                .filter(|rule| wildcard_match(&rule.pattern, &tag))
-                .collect();
-            if rules.is_empty() {
-                continue;
+        let mut rights = match TagRights::read(forge)? {
+            Ok(rights) => rights,
+            Err(why) => {
+                self.fail(Severity::Violation, why);
+                return Ok(());
             }
-            let mut allowed = false;
-            let mut unknown = Vec::new();
-            for access in rules.iter().flat_map(|rule| &rule.create) {
-                allowed |= match *access {
-                    CreateAccess::Level(0) | CreateAccess::DeployKey(_) => false,
-                    CreateAccess::Level(ADMINISTRATOR) => bot.admin,
-                    CreateAccess::Level(required) => level >= required,
-                    // GitLab also requires a user named by a rule to be a project member.
-                    CreateAccess::User(user) => user == bot.id && level > 0,
-                    CreateAccess::Group(group) => match grants.grant(forge, group, bot.id) {
-                        Grant::Allowed => true,
-                        Grant::Denied => false,
-                        Grant::Unknown(why) => {
-                            unknown.push(format!("group {group}: {why}"));
-                            false
-                        }
-                    },
-                };
-            }
-            let what = if exists {
-                format!("the release of the tag `{tag}`")
+        };
+        for &owner in open {
+            let owner = &self.owners[owner];
+            // A release of a protected tag needs the right to create the
+            // tag, also where the tag exists.
+            let what = if owner.tagged.is_some() {
+                format!("the release of the tag `{}`", owner.tag)
             } else {
-                format!("the tag `{tag}`")
+                format!("the tag `{}`", owner.tag)
             };
-            if !allowed && !unknown.is_empty() {
-                self.fail(
-                    Severity::Trouble,
-                    format!(
-                        "cannot tell whether the bot `{}` may create {what}, which a protected \
-                         tag allows members of a group to create: {}",
-                        bot.username,
-                        unknown.join("; ")
-                    ),
-                );
-                continue;
-            }
-            if !allowed {
-                let patterns: Vec<String> = rules
-                    .iter()
-                    .map(|rule| format!("`{}` ({})", rule.pattern, describe_rule(&rule.create)))
-                    .collect();
-                self.fail(
-                    Severity::Violation,
-                    format!(
-                        "the bot `{}`, with the access level {} ({}), may not create {what}, \
-                         which the protected tag {} covers; allow it to create these tags, or \
-                         raise its role",
-                        bot.username,
-                        level,
-                        level_name(level),
-                        patterns.join(" and ")
-                    ),
-                );
+            match rights.may_create(&owner.tag, &what) {
+                TagRight::Allowed => {}
+                TagRight::Denied(why) => self.fail(Severity::Violation, why),
+                TagRight::Unknown(why) => self.fail(Severity::Trouble, why),
             }
         }
         Ok(())
@@ -2876,64 +2801,6 @@ impl<'r> Run<'r> {
     }
 }
 
-/// Whether a protected tag rule that names a group lets the bot create the
-/// tag. As GitLab decides it, the project must be shared with exactly that
-/// group with the Developer role or higher, a share with a group above it
-/// or the group owning the project does not count, and the bot must be a
-/// member of the group itself, not through a group above it, with the
-/// Developer role or higher.
-#[derive(Default)]
-struct GroupGrants {
-    shares: Option<Result<Vec<crate::forge::GroupShare>, String>>,
-    grants: BTreeMap<u64, Grant>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Grant {
-    Allowed,
-    Denied,
-    /// GitLab's answers do not tell, for the reason given.
-    Unknown(String),
-}
-
-impl GroupGrants {
-    fn grant(&mut self, forge: &dyn Forge, group: u64, bot: u64) -> Grant {
-        if let Some(grant) = self.grants.get(&group) {
-            return grant.clone();
-        }
-        let shares = self
-            .shares
-            .get_or_insert_with(|| match forge.shared_groups() {
-                Ok(Some(shares)) => Ok(shares),
-                Ok(None) => Err(
-                    "GitLab does not list the groups the project is shared with to \
-                             the bot"
-                        .to_string(),
-                ),
-                Err(err) => Err(format!("{err:#}")),
-            });
-        let grant = match shares {
-            Err(why) => Grant::Unknown(why.clone()),
-            Ok(shares) => {
-                let shared = shares.iter().any(|share| {
-                    share.group == group && (DEVELOPER..=OWNER).contains(&share.access)
-                });
-                if !shared {
-                    Grant::Denied
-                } else {
-                    match forge.direct_group_member(group, bot) {
-                        Ok(Some(level)) if (DEVELOPER..=OWNER).contains(&level) => Grant::Allowed,
-                        Ok(_) => Grant::Denied,
-                        Err(err) => Grant::Unknown(format!("{err:#}")),
-                    }
-                }
-            }
-        };
-        self.grants.insert(group, grant.clone());
-        grant
-    }
-}
-
 /// A registry's answer about a version.
 enum Answer {
     Listed(String),
@@ -3054,63 +2921,6 @@ impl Left {
                 "{label} was not published, as the job's timeout was less than five minutes away"
             ),
         }
-    }
-}
-
-/// Whether a protected tag's name or wildcard, in which `*` stands for any
-/// text, matches `tag`.
-fn wildcard_match(pattern: &str, tag: &str) -> bool {
-    let mut parts = pattern.split('*');
-    let first = parts.next().unwrap_or_default();
-    let Some(mut rest) = tag.strip_prefix(first) else {
-        return false;
-    };
-    let parts: Vec<&str> = parts.collect();
-    let Some((last, middle)) = parts.split_last() else {
-        return rest.is_empty();
-    };
-    for part in middle {
-        match rest.find(part) {
-            Some(at) => rest = &rest[at + part.len()..],
-            None => return false,
-        }
-    }
-    rest.ends_with(last)
-}
-
-fn level_name(level: u32) -> &'static str {
-    match level {
-        0 => "no member",
-        1..=9 => "minimal access",
-        10..=14 => "Guest",
-        15..=19 => "Planner",
-        20..=24 => "Reporter",
-        25..=29 => "Security Manager",
-        30..=39 => "Developer",
-        40..=49 => "Maintainer",
-        50..=59 => "Owner",
-        _ => "administrator",
-    }
-}
-
-fn describe_rule(create: &[CreateAccess]) -> String {
-    let rules: Vec<String> = create
-        .iter()
-        .map(|access| match access {
-            CreateAccess::Level(0) => "no one".to_string(),
-            CreateAccess::Level(ADMINISTRATOR) => "administrators".to_string(),
-            CreateAccess::Level(level) => format!("{} or higher", level_name(*level)),
-            CreateAccess::User(user) => format!("user {user}"),
-            CreateAccess::Group(group) => format!(
-                "Developers and above of group {group}, where the project is shared with it"
-            ),
-            CreateAccess::DeployKey(key) => format!("deploy key {key}"),
-        })
-        .collect();
-    if rules.is_empty() {
-        "no one may create".to_string()
-    } else {
-        format!("may be created by {}", rules.join(", "))
     }
 }
 
@@ -3301,26 +3111,6 @@ mod tests {
                 warning.contains("the job's timeout does not limit this run"),
                 "{warning}"
             );
-        }
-    }
-
-    #[test]
-    fn protected_tag_wildcards() {
-        let cases = [
-            ("*", "api-v1.0.0", true),
-            ("api-v*", "api-v1.0.0", true),
-            ("*-v*", "@acme/core-v1.0.0", true),
-            ("v*", "api-v1.0.0", false),
-            ("api-v1.0.0", "api-v1.0.0", true),
-            ("api-v1.0.0", "api-v1.0.01", false),
-            ("*@*.*.*", "@acme/core@1.2.3", true),
-            ("*@*.*.*", "@acme/core@1.2", false),
-            ("*.*.*", "1.2.3", true),
-            ("*.*.*", "1.2.3-rc.1", true),
-            ("*.*.*", "v1.2", false),
-        ];
-        for (pattern, tag, matches) in cases {
-            assert_eq!(wildcard_match(pattern, tag), matches, "{pattern} {tag}");
         }
     }
 }

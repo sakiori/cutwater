@@ -10,7 +10,7 @@ use std::process::ExitCode;
 use anyhow::Result;
 
 use super::base::{self, Base};
-use super::init::TagHistory;
+use super::init::{TagHistory, unit_tags};
 use super::{Inspected, Planned, Repository};
 use crate::adapter::UnitVersion;
 use crate::changes::{self, ChangedFile, Status};
@@ -274,7 +274,7 @@ impl Additions {
         if added.is_empty() {
             return Ok(Additions { only, problems });
         }
-        let existing = repo.git.project_tags()?;
+        let existing = unit_tags(repo)?;
         for (name, entry) in added {
             let Some(history) = TagHistory::of(&repo.units, name, &existing) else {
                 continue;

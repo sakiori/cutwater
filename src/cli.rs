@@ -67,6 +67,10 @@ enum Command {
     /// nor any registry; a shallow clone is deepened from `origin` as
     /// `publish` deepens it.
     Released(ReleasedArgs),
+    /// Release a channel, such as nightly builds: tag the default branch as
+    /// it is, on a schedule, without changesets and without a commit.
+    #[command(subcommand)]
+    Channel(ChannelCommand),
 }
 
 #[derive(Debug, Args)]
@@ -198,6 +202,75 @@ pub enum PreCommand {
     Exit,
 }
 
+#[derive(Debug, Subcommand)]
+pub enum ChannelCommand {
+    /// Tag the tip of the default branch as the channel's next release, in a
+    /// scheduled pipeline of the default branch: compute the version from
+    /// the base file, the UTC day and the channel's tags, and create the tag
+    /// through GitLab's API with the bot's token, so that the tag's pipeline
+    /// runs as the bot and makes the release. A tip whose release is
+    /// finished gets no other tag; one whose release has no GitLab Release
+    /// yet fails the run, which names the pipeline to repair, unless another
+    /// tag has overtaken it. A base file that names a commit the code does
+    /// not contain stops it.
+    Tag {
+        #[command(flatten)]
+        channel: ChannelName,
+        /// Say what would be done and check that the bot, by its token's
+        /// scope and its role, may create the tag, and create nothing.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Say where the channel stands: the base, the release at the tip of the
+    /// default branch and whether it is finished, or the release that `tag`
+    /// would make there. Changes nothing.
+    Next {
+        #[command(flatten)]
+        channel: ChannelName,
+        /// Print the state as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Check a tag, in its pipeline, before anything is built and again
+    /// before it is published, whatever created it: that it is a release of
+    /// a channel, on the checked-out commit of the default branch, of a day
+    /// that has begun, with the base that commit gives and contains, after
+    /// every other tag of the channel, and that its commit is not released
+    /// yet.
+    Check {
+        /// The tag. Default: the tag of the pipeline, CI_COMMIT_TAG.
+        tag: Option<String>,
+    },
+    /// Print the version that the pipeline builds: its tag's, or in a
+    /// pipeline without a tag, and outside one, that of a rehearsal, number
+    /// 0 of the day the pipeline began. Needs no network.
+    Version {
+        /// The tag. Default: the tag of the pipeline, CI_COMMIT_TAG.
+        tag: Option<String>,
+        #[command(flatten)]
+        channel: ChannelName,
+        /// Also write the answer to this file as variables for CI, a GitLab
+        /// dotenv report: `CUTWATER_CHANNEL_VERSION` and, for a tag,
+        /// `CUTWATER_CHANNEL_TAG`.
+        #[arg(long, value_name = "FILE")]
+        dotenv: Option<std::path::PathBuf>,
+    },
+    /// Print the release notes of a tag, in Markdown: the project's own
+    /// commits since the channel's previous release, without the upstream's,
+    /// and the state of the upstream the code moved to.
+    Notes {
+        /// The tag. Default: the tag of the pipeline, CI_COMMIT_TAG.
+        tag: Option<String>,
+    },
+}
+
+#[derive(Debug, Args)]
+pub struct ChannelName {
+    /// The channel, where the repository has several.
+    #[arg(long, value_name = "NAME")]
+    pub channel: Option<String>,
+}
+
 fn unit_bump(value: &str) -> Result<(String, Bump), String> {
     let (name, bump) = value
         .rsplit_once(':')
@@ -223,6 +296,7 @@ pub fn main() -> ExitCode {
         Command::Goal(args) => commands::goal::run(&args),
         Command::Publish(args) => commands::publish::run(&args),
         Command::Released(args) => commands::released::run(&args),
+        Command::Channel(command) => commands::channel::run(&command),
     };
     match result {
         Ok(code) => code,

@@ -10,7 +10,7 @@ use std::process::Command;
 
 /// The GitLab CI variables and tokens the tool reads, which the tests set
 /// themselves.
-const CI_VARIABLES: [&str; 18] = [
+const CI_VARIABLES: [&str; 20] = [
     "CI_MERGE_REQUEST_DIFF_BASE_SHA",
     "CI_MERGE_REQUEST_TARGET_BRANCH_SHA",
     "CI_MERGE_REQUEST_SOURCE_BRANCH_SHA",
@@ -29,6 +29,8 @@ const CI_VARIABLES: [&str; 18] = [
     "CI_JOB_STARTED_AT",
     "CI_JOB_TIMEOUT",
     "CUTWATER_GITLAB_TOKEN",
+    "CI_COMMIT_TAG",
+    "CI_PIPELINE_CREATED_AT",
 ];
 
 /// The proxy settings an HTTP client reads, which would send the tests'
@@ -116,6 +118,14 @@ impl Repo {
         std::fs::write(path, content).unwrap();
     }
 
+    pub fn executable(&self, path: &str) {
+        std::fs::set_permissions(
+            self.path().join(path),
+            std::os::unix::fs::PermissionsExt::from_mode(0o755),
+        )
+        .unwrap();
+    }
+
     pub fn read(&self, path: &str) -> String {
         std::fs::read_to_string(self.path().join(path)).unwrap()
     }
@@ -183,8 +193,7 @@ impl Repo {
             assert_cmd::cargo::cargo_bin!("cutwater").display()
         ));
         std::fs::write(&hook, script).unwrap();
-        std::fs::set_permissions(&hook, std::os::unix::fs::PermissionsExt::from_mode(0o755))
-            .unwrap();
+        self.executable(".git/hooks/pre-commit");
     }
 
     /// The tool, run in the repository with no CI variables set.

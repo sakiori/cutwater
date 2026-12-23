@@ -1637,6 +1637,26 @@ fn adapter_failure_fails_only_its_unit() {
     assert_eq!(record["tags"][1]["state"], json!("incomplete"));
 }
 
+/// The registries would take the packages, and GitLab no tag.
+#[test]
+fn a_token_that_only_reads_publishes_nothing() {
+    let (repo, _, _) = workspace();
+    let registry = Registry::new(&[("core", &["1.0.0"]), ("api", &["1.4.2"])]);
+    let mut gitlab = GitLab::new();
+    gitlab.no_tag("core-v2.0.0");
+    gitlab.no_tag("api-v1.4.3");
+    gitlab.scopes(r#"["read_api"]"#);
+    let writes = gitlab.no_writes();
+    publish(&repo, &gitlab, &registry)
+        .assert()
+        .code(1)
+        .stderr(contains("read_api").and(contains("needs the scope `api`")));
+    for mock in writes {
+        mock.assert();
+    }
+    assert!(!registry.queries().contains("npm publish"));
+}
+
 #[test]
 fn group_rules_need_a_project_shared_with_the_group() {
     let (repo, _, _) = workspace();

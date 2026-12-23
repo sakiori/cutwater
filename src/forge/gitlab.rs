@@ -10,6 +10,7 @@ use gitlab::api::common::{SortOrder, path_escaped};
 use gitlab::api::endpoint_prelude::Method;
 use gitlab::api::endpoint_prelude::QueryParams;
 use gitlab::api::groups::members::GroupMember;
+use gitlab::api::personal_access_tokens::PersonalAccessTokenSelf;
 use gitlab::api::projects::members::AllProjectMember;
 use gitlab::api::projects::merge_requests::notes::CreateMergeRequestNote;
 use gitlab::api::projects::merge_requests::{
@@ -20,20 +21,22 @@ use gitlab::api::projects::packages::package_files::PackageFiles;
 use gitlab::api::projects::pipelines::{PipelineJobs, PipelineOrderBy, PipelineSource, Pipelines};
 use gitlab::api::projects::protected_tags::ProtectedTags;
 use gitlab::api::projects::releases::links::{CreateReleaseLink, LinkType};
-use gitlab::api::projects::releases::{CreateRelease, CreateReleaseAssetLinks};
+use gitlab::api::projects::releases::{CreateRelease, CreateReleaseAssetLinks, ProjectReleases};
 use gitlab::api::projects::repository::branches::Branch;
 use gitlab::api::projects::repository::commits::{CommitAction, CommitActionType, CreateCommit};
-use gitlab::api::projects::repository::tags::Tag;
+use gitlab::api::projects::repository::tags::{CreateTag, Tag};
 use gitlab::api::users::CurrentUser;
 use gitlab::api::{self, ApiError, Endpoint, Pageable, Pagination, Query};
 use gitlab::{CertificateBundle, GitlabBuilder, RestError};
 use serde::Deserialize;
+use serde::de::IgnoredAny;
 
 use super::{
     Bot, Commit, CreateAccess, FileChange, Forge, GroupShare, LinkedAsset, MergeMethod,
     MergeRequest, MergeSettings, NewCommit, NewRelease, PackageFile, Pipeline, ProtectedTag,
     Release, ReleaseLink,
 };
+use crate::ci::variable;
 use crate::config::{GitLabSettings, JOB_TOKEN_VARIABLE};
 
 /// GitLab CI's URL of the instance, such as `https://gitlab.com`.
@@ -50,6 +53,7 @@ const JOB_TOKEN_PREFIX: &str = "glcbt-";
 pub enum BotCommand {
     Mr,
     Publish,
+    ChannelTag,
 }
 
 impl BotCommand {
@@ -57,6 +61,7 @@ impl BotCommand {
         match self {
             BotCommand::Mr => "mr",
             BotCommand::Publish => "publish",
+            BotCommand::ChannelTag => "channel tag",
         }
     }
 
@@ -69,6 +74,9 @@ impl BotCommand {
             BotCommand::Publish => {
                 "it acts with the rights of whoever started the pipeline, so whether a protected \
                  release tag can be created would depend on who merged."
+            }
+            BotCommand::ChannelTag => {
+                "a tag created with it starts no pipeline, so nothing would build the release."
             }
         }
     }
@@ -93,6 +101,9 @@ pub struct Connection {
     /// The variable the token came from, to name it in messages.
     pub token_variable: String,
     token: Token,
+    /// Whether the token is the CI job token, which GitLab takes in a
+    /// header of its own.
+    job_token: bool,
     /// The PEM certificates to trust besides the system's.
     ca_file: Option<String>,
 }
@@ -103,12 +114,6 @@ impl Connection {
     /// bot token from the variable the configuration names. Refuses the CI
     /// job token.
     pub fn from_env(settings: &GitLabSettings, command: BotCommand) -> Result<Connection> {
-        let variable = |name: &str| {
-            std::env::var(name)
-                .ok()
-                .map(|value| value.trim().to_string())
-                .filter(|value| !value.is_empty())
-        };
         let token_variable = settings.token_variable.clone();
         let why = command.why_not_the_job_token();
         let name = command.name();
@@ -128,6 +133,30 @@ impl Connection {
                  scope."
             );
         }
+        Self::in_pipeline(name, token_variable, token)
+    }
+
+    /// The connection of the pipeline the tool runs in, for `command`, which
+    /// only reads the project's releases: with the bot's token where the job
+    /// has it, and otherwise with the job token, which GitLab lets read them.
+    pub fn for_reading(settings: &GitLabSettings, command: &str) -> Result<Connection> {
+        let bot = settings.token_variable.as_str();
+        let Some((from, token)) = [bot, JOB_TOKEN_VARIABLE]
+            .into_iter()
+            .find_map(|name| Some((name, variable(name)?)))
+        else {
+            bail!(
+                "neither {bot} nor {JOB_TOKEN_VARIABLE} is set, and `{command}` reads the \
+                 project's releases with one of them; run it in a GitLab CI pipeline"
+            );
+        };
+        let job_token = from == JOB_TOKEN_VARIABLE || token.starts_with(JOB_TOKEN_PREFIX);
+        let mut connection = Self::in_pipeline(command, from.to_string(), token)?;
+        connection.job_token = job_token;
+        Ok(connection)
+    }
+
+    fn in_pipeline(name: &str, token_variable: String, token: String) -> Result<Connection> {
         let server = variable(SERVER_URL_VARIABLE).ok_or_else(|| {
             anyhow!(
                 "{SERVER_URL_VARIABLE} is not set; run `{name}` in a GitLab CI pipeline, or set it \
@@ -153,6 +182,7 @@ impl Connection {
             project,
             token_variable,
             token: Token(token),
+            job_token: false,
             ca_file: None,
         }
     }
@@ -185,6 +215,9 @@ impl GitLab {
             );
         };
         let mut builder = GitlabBuilder::new(host, connection.token.0.as_str());
+        if connection.job_token {
+            builder.job_token();
+        }
         builder.user_agent(concat!("cutwater/", env!("CARGO_PKG_VERSION")));
         if !secure {
             builder.insecure();
@@ -306,6 +339,37 @@ impl GitLab {
         api::ignore(endpoint)
             .query(&self.client)
             .map_err(|err| self.failed(what, err))
+    }
+
+    /// The first pipeline that `endpoint` lists.
+    fn first_pipeline(&self, what: &str, endpoint: Pipelines) -> Result<Option<Pipeline>> {
+        let found: Vec<PipelineJson> = api::paged(endpoint, Pagination::Limit(1))
+            .query(&self.client)
+            .map_err(|err| self.failed(what, err))?;
+        Ok(found.into_iter().next().map(|json| Pipeline {
+            id: json.id,
+            status: json.status,
+            url: json.web_url,
+        }))
+    }
+
+    /// Fails where GitLab hides the project's releases from the token.
+    fn releases_visible(&self) -> Result<()> {
+        let endpoint = ProjectReleases::builder()
+            .project(self.project())
+            .build()
+            .context("the releases endpoint lacks a field")?;
+        let listed: Result<Vec<IgnoredAny>, _> =
+            api::paged(endpoint, Pagination::Limit(1)).query(&self.client);
+        match listed {
+            Ok(_) => Ok(()),
+            Err(err) if status(&err) == Some(404) => bail!(
+                "GitLab does not show the project's releases to the token in {}, so whether a tag \
+                 has one is unknown",
+                self.token_variable
+            ),
+            Err(err) => Err(self.failed("list the project's releases", err)),
+        }
     }
 
     /// Like [`Self::query`], with `None` for a resource that does not exist.
@@ -479,6 +543,11 @@ impl From<CreateAccessJson> for CreateAccess {
             CreateAccess::Level(json.access_level.unwrap_or(0))
         }
     }
+}
+
+#[derive(Deserialize)]
+struct TokenJson {
+    scopes: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -759,6 +828,18 @@ impl Forge for GitLab {
         })
     }
 
+    fn token_scopes(&self) -> Result<Option<Vec<String>>> {
+        let endpoint = PersonalAccessTokenSelf::builder()
+            .build()
+            .context("the token endpoint lacks a field")?;
+        match endpoint.query(&self.client) {
+            Ok(TokenJson { scopes }) => Ok(Some(scopes)),
+            // A fine-grained token may lack the permission to read itself.
+            Err(err) if matches!(status(&err), Some(400 | 403 | 404)) => Ok(None),
+            Err(err) => Err(self.failed("read the scopes of the bot's token", err)),
+        }
+    }
+
     fn access_level(&self, user: u64) -> Result<u32> {
         let endpoint = AllProjectMember::builder()
             .project(self.project())
@@ -833,6 +914,28 @@ impl Forge for GitLab {
         Ok(tag.map(|tag| tag.commit.id))
     }
 
+    fn create_tag(&self, name: &str, commit: &str, message: &str) -> Result<()> {
+        let endpoint = CreateTag::builder()
+            .project(self.project())
+            .tag_name(name)
+            .ref_(commit)
+            .message(message)
+            .build()
+            .context("the tag endpoint lacks a field")?;
+        self.send(&format!("create the tag `{name}`"), endpoint)
+    }
+
+    fn tag_pipeline(&self, tag: &str) -> Result<Option<Pipeline>> {
+        let endpoint = Pipelines::builder()
+            .project(self.project())
+            .ref_(tag)
+            .order_by(PipelineOrderBy::Id)
+            .sort(SortOrder::Descending)
+            .build()
+            .context("the pipelines endpoint lacks a field")?;
+        self.first_pipeline(&format!("list the pipelines of the tag `{tag}`"), endpoint)
+    }
+
     fn release(&self, tag: &str) -> Result<Option<Release>> {
         let endpoint = ReleaseByTag {
             project: self.project(),
@@ -840,6 +943,9 @@ impl Forge for GitLab {
         };
         let release: Option<ReleaseJson> =
             self.query_optional(&format!("read the release of `{tag}`"), &endpoint)?;
+        if release.is_none() {
+            self.releases_visible()?;
+        }
         Ok(release.map(|release| Release {
             links: release
                 .assets
@@ -863,10 +969,8 @@ impl Forge for GitLab {
             .sort(SortOrder::Descending)
             .build()
             .context("the pipelines endpoint lacks a field")?;
-        let found: Vec<PipelineJson> = api::paged(endpoint, Pagination::Limit(1))
-            .query(&self.client)
-            .map_err(|err| self.failed(&format!("list the pipelines of {commit}"), err))?;
-        let Some(found) = found.into_iter().next() else {
+        let found = self.first_pipeline(&format!("list the pipelines of {commit}"), endpoint)?;
+        let Some(found) = found else {
             return Ok(None);
         };
         // The status does not tell a pipeline without jobs: `skipped` is
@@ -878,7 +982,7 @@ impl Forge for GitLab {
                 .pipeline(found.id)
                 .build()
                 .context("the pipeline jobs endpoint lacks a field")?;
-            let jobs: Vec<serde::de::IgnoredAny> = api::paged(endpoint, Pagination::Limit(1))
+            let jobs: Vec<IgnoredAny> = api::paged(endpoint, Pagination::Limit(1))
                 .query(&self.client)
                 .map_err(|err| {
                     self.failed(&format!("list the jobs of pipeline #{}", found.id), err)
@@ -887,11 +991,7 @@ impl Forge for GitLab {
                 return Ok(None);
             }
         }
-        Ok(Some(Pipeline {
-            id: found.id,
-            status: found.status,
-            url: found.web_url,
-        }))
+        Ok(Some(found))
     }
 
     fn package_files(&self, package: &str, version: &str) -> Result<Vec<PackageFile>> {
@@ -1517,6 +1617,25 @@ mod tests {
             forge.release("@acme/core@2.0.0").unwrap(),
             Some(Release::default())
         );
+        let list = "/api/v4/projects/7/releases";
+        let hidden = server
+            .mock("GET", list)
+            .match_query(Matcher::Any)
+            .with_status(404)
+            .with_body(r#"{"message": "404 Project Not Found"}"#)
+            .create();
+        let message = format!("{:#}", forge.release("api-v1.4.4").unwrap_err());
+        assert!(
+            message.contains("does not show the project's releases")
+                && message.contains("CUTWATER_GITLAB_TOKEN"),
+            "{message}"
+        );
+        hidden.remove();
+        server
+            .mock("GET", list)
+            .match_query(Matcher::Any)
+            .with_body("[]")
+            .create();
         assert_eq!(forge.release("api-v1.4.4").unwrap(), None);
         let pipeline = forge.push_pipeline("aaa", "main").unwrap().unwrap();
         assert_eq!(

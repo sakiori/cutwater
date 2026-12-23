@@ -90,6 +90,11 @@ fn location_variables() -> &'static [String] {
     })
 }
 
+/// Whether `name` has the form of a commit's full name.
+pub fn is_full_name(name: &str) -> bool {
+    matches!(name.len(), 40 | 64) && name.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 /// A git handle bound to the top-level directory of a working tree.
 #[derive(Debug, Clone)]
 pub struct Git {

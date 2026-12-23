@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use toml::Spanned;
 
 use crate::adapter::AdapterKind;
+use crate::channel::Template;
 
 /// The configuration file, relative to the repository root.
 pub const CONFIG_FILE: &str = ".cutwater/config.toml";
@@ -60,6 +61,11 @@ pub struct Config {
     /// Fixed groups: units that always share one version and one tag.
     #[serde(default, rename = "group")]
     pub groups: Vec<GroupSettings>,
+    /// Channels: releases that a schedule makes of the default branch, such
+    /// as nightly builds, without changesets and without a commit. They
+    /// stand beside the units, whose releases they do not touch.
+    #[serde(default, rename = "channel")]
+    pub channels: Vec<ChannelSettings>,
     /// Repository checks: commands that `check`, `goal` or both run after
     /// their own checks. A check receives the units and the plan as JSON on
     /// standard input, runs in the repository root, and fails the step with
@@ -336,6 +342,28 @@ pub struct GroupSettings {
     pub tag: Option<String>,
 }
 
+/// A channel: releases of whatever the default branch holds when
+/// `cutwater channel tag` runs, each recorded by its tag alone.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct ChannelSettings {
+    /// The channel's name, unique among the channels.
+    #[schemars(with = "String")]
+    pub name: Spanned<String>,
+    /// The file that says what the code contains of the upstream, relative
+    /// to the repository root, in the form of `schema/upstream.schema.json`.
+    /// The base of the channel's versions is the upstream release it names
+    /// with the patch number raised by one.
+    pub base: String,
+    /// The template of the channel's tags,
+    /// `<prefix>{base}-<label>.{date}.{n}`, such as
+    /// `v{base}-nightly.{date}.{n}`: `{date}` is the UTC day as `YYYYMMDD`,
+    /// and `{n}` numbers the day's releases from 1 to 99. The version is the
+    /// tag without the prefix.
+    #[schemars(with = "String")]
+    pub tag: Template,
+}
+
 impl Config {
     /// Reads the configuration of the repository at `root`. From here on no
     /// process this one starts receives the variable `npm.token-variable`
@@ -442,6 +470,26 @@ impl Config {
                 );
             }
         }
+        for (index, channel) in config.channels.iter().enumerate() {
+            let name = channel.name.get_ref();
+            let line = config.line(&channel.name);
+            if name.trim().is_empty() {
+                bail!("{CONFIG_FILE}, line {line}: a channel has an empty `name`");
+            }
+            for other in &config.channels[..index] {
+                let same = if other.name.get_ref() == name {
+                    format!("are named `{name}`")
+                } else if other.tag == channel.tag {
+                    format!("have the `tag` `{}`", channel.tag)
+                } else {
+                    continue;
+                };
+                bail!(
+                    "{CONFIG_FILE}, lines {} and {line}: two channels {same}",
+                    config.line(&other.name)
+                );
+            }
+        }
         for unit in &config.units {
             for pattern in unit.assets.iter().flatten() {
                 if let Some(name) = crate::assets::names_a_written_file(pattern.get_ref()) {
@@ -515,6 +563,13 @@ impl Config {
             exclude: &settings.exclude,
             tag: settings.tag.as_deref(),
         }
+    }
+
+    /// Whether the tag `tag` is a channel's, and so no unit's.
+    pub fn is_channel_tag(&self, tag: &str) -> bool {
+        self.channels
+            .iter()
+            .any(|channel| channel.tag.read(tag).is_some())
     }
 
     /// The entry of the unit `unit`; `None` for one that is not listed.
@@ -696,6 +751,39 @@ mod tests {
         );
         assert!(
             message.contains("lines 2 and 7: two repository checks are named `lint`"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn channels_have_a_name_and_tags_of_their_own() {
+        let channel = |name: &str, tag: &str| {
+            format!("[[channel]]\nname = \"{name}\"\nbase = \"base.toml\"\ntag = \"{tag}\"\n\n")
+        };
+        let nightly = channel("nightly", "v{base}-nightly.{date}.{n}");
+        let weekly = channel("weekly", "v{base}-weekly.{date}.{n}");
+        let config = Config::parse(&format!("{nightly}{weekly}")).unwrap();
+        assert!(config.is_channel_tag("v0.1.14-weekly.20261222.1"));
+        assert!(!config.is_channel_tag("v0.1.14"));
+
+        let message = error(&format!("{nightly}{nightly}"));
+        assert!(
+            message.contains("lines 2 and 7: two channels are named `nightly`"),
+            "{message}"
+        );
+        let message = error(&format!(
+            "{nightly}{}",
+            nightly.replace("\"nightly\"", "\"n\"")
+        ));
+        assert!(message.contains("two channels have the `tag`"), "{message}");
+        let message = error(&channel(" ", "v{base}-nightly.{date}.{n}"));
+        assert!(
+            message.contains("line 2: a channel has an empty"),
+            "{message}"
+        );
+        let message = error(&channel("nightly", "v{version}"));
+        assert!(
+            message.contains("line 4") && message.contains("is not of the form"),
             "{message}"
         );
     }

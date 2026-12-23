@@ -516,6 +516,7 @@ dependencies = [
  "base64 0.22.1",
  "bstr",
  "cargo_metadata",
+ "chrono",
  "clap",
  "configparser",
  "dialoguer",

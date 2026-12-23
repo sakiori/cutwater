@@ -497,6 +497,14 @@ pub fn run(args: &InitArgs) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
+/// The project's tags that may be a unit's: all but the channels', which
+/// a unit's tag template may match as prereleases.
+pub fn unit_tags(repo: &Repository) -> Result<BTreeMap<String, String>> {
+    let mut tags = repo.git.project_tags()?;
+    tags.retain(|tag, _| !repo.config.is_channel_tag(tag));
+    Ok(tags)
+}
+
 /// What the project's tags say of the releases of a unit that no registry
 /// takes: they are its registry.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -645,7 +653,7 @@ fn add(git: Git, args: &InitArgs) -> Result<ExitCode> {
         }
     }
 
-    let existing = repo.git.project_tags()?;
+    let existing = unit_tags(&repo)?;
     let mut problems = Vec::new();
     let mut said = Vec::new();
     for name in &args.units {

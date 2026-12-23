@@ -13,6 +13,14 @@
         "tag": null
       }
     },
+    "channel": {
+      "description": "Channels: releases that a schedule makes of the default branch, such\nas nightly builds, without changesets and without a commit. They\nstand beside the units, whose releases they do not touch.",
+      "type": "array",
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/ChannelSettings"
+      }
+    },
     "check": {
       "description": "Repository checks: commands that `check`, `goal` or both run after\ntheir own checks. A check receives the units and the plan as JSON on\nstandard input, runs in the repository root, and fails the step with\na non-zero exit; what it prints appears in the step's output.",
       "type": "array",
@@ -140,6 +148,30 @@
         }
       },
       "additionalProperties": false
+    },
+    "ChannelSettings": {
+      "description": "A channel: releases of whatever the default branch holds when\n`cutwater channel tag` runs, each recorded by its tag alone.",
+      "type": "object",
+      "properties": {
+        "base": {
+          "description": "The file that says what the code contains of the upstream, relative\nto the repository root, in the form of `schema/upstream.schema.json`.\nThe base of the channel's versions is the upstream release it names\nwith the patch number raised by one.",
+          "type": "string"
+        },
+        "name": {
+          "description": "The channel's name, unique among the channels.",
+          "type": "string"
+        },
+        "tag": {
+          "description": "The template of the channel's tags,\n`<prefix>{base}-<label>.{date}.{n}`, such as\n`v{base}-nightly.{date}.{n}`: `{date}` is the UTC day as `YYYYMMDD`,\nand `{n}` numbers the day's releases from 1 to 99. The version is the\ntag without the prefix.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "base",
+        "tag"
+      ]
     },
     "CheckSettings": {
       "description": "A repository check: a command that a step runs after its own checks.",

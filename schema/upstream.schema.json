@@ -1,0 +1,79 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "cutwater upstream",
+  "description": "What the code contains of its upstream, in the file a channel names as its\n`base`. Whoever takes a newer state of the upstream into the code, a\nperson or a tool, writes the file in the same change.",
+  "type": "object",
+  "properties": {
+    "name": {
+      "description": "The upstream's name, as release notes show it.",
+      "type": "string"
+    },
+    "release": {
+      "description": "The newest release of the upstream that the code contains.",
+      "$ref": "#/$defs/UpstreamRelease"
+    },
+    "taken": {
+      "description": "How far the code was taken from the upstream, where that is beyond\nthe release: a later commit, such as a build between two releases.\nWithout it, the code was taken up to the release.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Taken"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "name",
+    "release"
+  ],
+  "$defs": {
+    "Taken": {
+      "description": "The state of the upstream that the code was taken from.",
+      "type": "object",
+      "properties": {
+        "commit": {
+          "description": "The full name of the newest commit of the upstream that the code\ncontains. Release notes leave out this commit, that of the release,\nand those before them.",
+          "type": "string"
+        },
+        "tag": {
+          "description": "The tag that names the commit, where the upstream gave it one.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "commit"
+      ]
+    },
+    "UpstreamRelease": {
+      "description": "A release of the upstream.",
+      "type": "object",
+      "properties": {
+        "commit": {
+          "description": "The full name of the commit that the tag points at, which the code\ncontains.",
+          "type": "string"
+        },
+        "tag": {
+          "description": "Its tag in the upstream's repository.",
+          "type": "string"
+        },
+        "version": {
+          "description": "Its version, `<major>.<minor>.<patch>`. The channel's releases are\nprereleases of the patch after it.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "version",
+        "tag",
+        "commit"
+      ]
+    }
+  }
+}
