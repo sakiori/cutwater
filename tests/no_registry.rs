@@ -149,8 +149,7 @@ fn publish(repo: &Repo, gitlab: &GitLab, registry: &Registry) -> assert_cmd::Com
     command
         .arg("publish")
         .env("PATH", registry.path())
-        .env("GITLAB_CI", "true")
-        .env("CI_COMMIT_BRANCH", "main")
+        .envs(repo.push_pipeline())
         .env("CI_SERVER_URL", gitlab.url())
         .env("CI_PROJECT_ID", "7")
         .env("CUTWATER_GITLAB_TOKEN", TOKEN);
@@ -953,7 +952,7 @@ fn release_without_its_files_or_its_tag_is_reported() {
     };
     let missing = format!(
         "`kvm` 0.3.0 has no registry, and the tag `kvm-v0.3.0` with a release that links its \
-         files is missing, although the pipeline of its release commit {release} finished; retry \
+         files is missing, although the push pipeline of its release commit {release} finished; retry \
          the `publish` job of pipeline #41"
     );
     let keenetic: Package = ("keenetic", "0.1.0", &KEENETIC_FILES);
@@ -980,7 +979,7 @@ fn release_without_its_files_or_its_tag_is_reported() {
     .code(1)
     .stderr(contains(format!(
         "`kvm` 0.3.0 has no registry, and its release `kvm-v0.3.0` is incomplete: the generic \
-         package `kvm` 0.3.0 holds no file for `dist/kvm-*`, although the pipeline of its \
+         package `kvm` 0.3.0 holds no file for `dist/kvm-*`, although the push pipeline of its \
          release commit {release} finished"
     )));
     later(
@@ -992,7 +991,7 @@ fn release_without_its_files_or_its_tag_is_reported() {
     )
     .success()
     .stderr(contains(
-        "is not there yet; the pipeline of its release commit",
+        "is not there yet; the push pipeline of its release commit",
     ));
 
     // A release that links one of the two files its package holds is not
@@ -1009,13 +1008,83 @@ fn release_without_its_files_or_its_tag_is_reported() {
     .stderr(contains(format!(
         "`kvm` 0.3.0 has no registry, and its release `kvm-v0.3.0` is incomplete: it does not \
          link `kvm-linux-amd64`, which the generic package `kvm` 0.3.0 holds, although the \
-         pipeline of its release commit {release} finished; retry the `publish` job of pipeline \
+         push pipeline of its release commit {release} finished; retry the `publish` job of pipeline \
          #41"
     )));
     assert_eq!(
         states(&record(&assert.get_output().stdout), "units", "unit"),
         [pair("keenetic", "present"), pair("kvm", "missing")]
     );
+}
+
+/// A unit without a registry and without release assets has nothing that a
+/// run could find missing before it tags, so the rule alone keeps a nightly
+/// pipeline of the release commit from announcing a release that the push
+/// pipeline did not make. A release commit without a push pipeline is left
+/// behind by the unit's next release.
+#[test]
+fn unit_without_files_is_released_by_the_push_pipeline_alone() {
+    let repo = Repo::with(
+        "[[unit]]\nname = \"kvm\"\npath = \"cmd/kvm\"\nadapter = \"none\"\n",
+        &[("cmd/kvm/main.go", "package main\n")],
+    );
+    init(&repo, &["--unit", "kvm", "--new", "kvm"]).success();
+    repo.commit("Add kvm");
+    let release = |entry: &str| {
+        repo.write(".changeset/a.md", &changeset("kvm", "minor", entry));
+        repo.cutwater().arg("version").assert().success();
+        repo.commit("Release")
+    };
+    let first = release("The first release.");
+    let registry = Registry::new(&[]);
+
+    let mut gitlab = GitLab::new();
+    gitlab.no_tag("v0.1.0");
+    gitlab.pipeline(&first, "failed");
+    let writes = gitlab.no_writes();
+    let assert = publish(&repo, &gitlab, &registry)
+        .arg("--json")
+        .env("CI_PIPELINE_SOURCE", "schedule")
+        .assert()
+        .code(1)
+        .stderr(contains(format!(
+            "is missing, although the push pipeline of its release commit {first} finished; retry \
+             the `publish` job of pipeline #41"
+        )));
+    for mock in writes {
+        mock.assert();
+    }
+    assert_eq!(
+        states(&record(&assert.get_output().stdout), "units", "unit"),
+        [pair("kvm", "missing")]
+    );
+
+    // GitLab has a pipeline started by hand, and none of the push.
+    let mut gitlab = GitLab::new();
+    gitlab.no_tag("v0.1.0");
+    gitlab.no_pipeline(&first);
+    let writes = gitlab.no_writes();
+    publish(&repo, &gitlab, &registry)
+        .env("CI_PIPELINE_SOURCE", "web")
+        .assert()
+        .code(1)
+        .stderr(contains(
+            "publishes it; GitLab has no push pipeline with a job of that commit; add a changeset \
+             for `kvm` and for every unpublished unit released since that depends on it",
+        ))
+        .stderr(contains("finished").not());
+    for mock in writes {
+        mock.assert();
+    }
+
+    let second = release("Released again.");
+    let mut gitlab = GitLab::new();
+    gitlab.no_tag("v0.2.0");
+    let (create, releases) = gitlab.releases();
+    publish(&repo, &gitlab, &registry).assert().success();
+    create.expect(1).assert();
+    assert_eq!(releases.json()[0]["tag_name"], "v0.2.0");
+    assert_eq!(releases.json()[0]["ref"], second);
 }
 
 /// `publish --json` in a pipeline later than the release commit's, whose

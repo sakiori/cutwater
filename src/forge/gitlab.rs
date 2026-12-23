@@ -17,7 +17,7 @@ use gitlab::api::projects::merge_requests::{
 };
 use gitlab::api::projects::packages::generic::UploadPackageFile;
 use gitlab::api::projects::packages::package_files::PackageFiles;
-use gitlab::api::projects::pipelines::{PipelineOrderBy, Pipelines};
+use gitlab::api::projects::pipelines::{PipelineJobs, PipelineOrderBy, PipelineSource, Pipelines};
 use gitlab::api::projects::protected_tags::ProtectedTags;
 use gitlab::api::projects::releases::links::{CreateReleaseLink, LinkType};
 use gitlab::api::projects::releases::{CreateRelease, CreateReleaseAssetLinks};
@@ -853,11 +853,12 @@ impl Forge for GitLab {
         }))
     }
 
-    fn latest_pipeline(&self, commit: &str, branch: &str) -> Result<Option<Pipeline>> {
+    fn push_pipeline(&self, commit: &str, branch: &str) -> Result<Option<Pipeline>> {
         let endpoint = Pipelines::builder()
             .project(self.project())
             .sha(commit)
             .ref_(branch)
+            .source(PipelineSource::Push)
             .order_by(PipelineOrderBy::Id)
             .sort(SortOrder::Descending)
             .build()
@@ -865,10 +866,31 @@ impl Forge for GitLab {
         let found: Vec<PipelineJson> = api::paged(endpoint, Pagination::Limit(1))
             .query(&self.client)
             .map_err(|err| self.failed(&format!("list the pipelines of {commit}"), err))?;
-        Ok(found.into_iter().next().map(|json| Pipeline {
-            id: json.id,
-            status: json.status,
-            url: json.web_url,
+        let Some(found) = found.into_iter().next() else {
+            return Ok(None);
+        };
+        // The status does not tell a pipeline without jobs: `skipped` is
+        // also one whose jobs all wait to be started by hand, and `failed`
+        // one whose jobs ran.
+        if matches!(found.status.as_str(), "skipped" | "failed") {
+            let endpoint = PipelineJobs::builder()
+                .project(self.project())
+                .pipeline(found.id)
+                .build()
+                .context("the pipeline jobs endpoint lacks a field")?;
+            let jobs: Vec<serde::de::IgnoredAny> = api::paged(endpoint, Pagination::Limit(1))
+                .query(&self.client)
+                .map_err(|err| {
+                    self.failed(&format!("list the jobs of pipeline #{}", found.id), err)
+                })?;
+            if jobs.is_empty() {
+                return Ok(None);
+            }
+        }
+        Ok(Some(Pipeline {
+            id: found.id,
+            status: found.status,
+            url: found.web_url,
         }))
     }
 
@@ -1462,6 +1484,7 @@ mod tests {
             .match_query(Matcher::AllOf(vec![
                 Matcher::UrlEncoded("sha".into(), "aaa".into()),
                 Matcher::UrlEncoded("ref".into(), "main".into()),
+                Matcher::UrlEncoded("source".into(), "push".into()),
                 Matcher::UrlEncoded("order_by".into(), "id".into()),
                 Matcher::UrlEncoded("sort".into(), "desc".into()),
             ]))
@@ -1495,7 +1518,7 @@ mod tests {
             Some(Release::default())
         );
         assert_eq!(forge.release("api-v1.4.4").unwrap(), None);
-        let pipeline = forge.latest_pipeline("aaa", "main").unwrap().unwrap();
+        let pipeline = forge.push_pipeline("aaa", "main").unwrap().unwrap();
         assert_eq!(
             pipeline,
             Pipeline {
@@ -1505,7 +1528,7 @@ mod tests {
             }
         );
         assert!(!pipeline.finished());
-        assert_eq!(forge.latest_pipeline("bbb", "main").unwrap(), None);
+        assert_eq!(forge.push_pipeline("bbb", "main").unwrap(), None);
     }
 
     /// A file that GitLab keeps in object storage is fetched there without

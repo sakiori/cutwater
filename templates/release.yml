@@ -276,7 +276,7 @@ spec:
       # <sign the checksums> <cosign url>: `cutwater publish`, whose record
       # becomes cutwater-publish.json once it ends, so that no package takes
       # the file in while it runs. With `true` it signs the checksums of what
-      # this commit releases; a commit that releases nothing needs no cosign.
+      # this run releases; a run that releases nothing needs no cosign.
       cutwater_publish() {
         cutwater_record="$CUTWATER_HOME/publish.json"
         cutwater_signs=""
@@ -354,9 +354,10 @@ cutwater-mr:
     - cutwater mr
 
 # Default branch pipelines, one `publish` at a time; the release commit's
-# pipeline is the only one that publishes its release, so a newer pipeline
-# never cancels it. Jobs that need it start once it succeeded and find the
-# record of its run in cutwater-publish.json.
+# push pipeline is the only one that publishes its release, so a newer
+# pipeline never cancels it, and every other pipeline only checks the
+# releases. Jobs that need it start once it succeeded and find the record of
+# its run in cutwater-publish.json.
 cutwater-publish:
   extends:
     - .cutwater-tool
@@ -385,11 +386,11 @@ cutwater-publish:
 
 # Default branch pipelines: whether the pipeline releases its commit, as a
 # dotenv report for the project's jobs that build or take a release.
-# CUTWATER_RELEASED is `true` in the push pipeline of a commit that
-# `cutwater released` names units for, and `false` in every other pipeline;
-# with it come CUTWATER_RELEASED_VERSION and CUTWATER_RELEASED_TAG when the
-# commit releases exactly one tag. A job of a later stage receives them, one
-# with `needs` only when it needs this job.
+# CUTWATER_RELEASED is `true` where `cutwater released` names units, by the
+# rule that `cutwater publish` follows too, and `false` in every other
+# pipeline; with it come CUTWATER_RELEASED_VERSION and
+# CUTWATER_RELEASED_TAG when the commit releases exactly one tag. A job of a
+# later stage receives them, one with `needs` only when it needs this job.
 cutwater-released:
   extends: .cutwater-tool
   stage: .pre
@@ -398,12 +399,7 @@ cutwater-released:
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
   script:
     - |
-      if [ "$CI_PIPELINE_SOURCE" = push ]; then
-        cutwater released --dotenv cutwater-released.env
-      else
-        echo "only a push pipeline releases its commit, and this is a $CI_PIPELINE_SOURCE pipeline"
-        echo CUTWATER_RELEASED=false > cutwater-released.env
-      fi
+      cutwater released --dotenv cutwater-released.env
       cat cutwater-released.env
   artifacts:
     reports:
@@ -415,7 +411,7 @@ cutwater-released:
 # a pipeline has before any of them runs, so no rule can ask the tool: the
 # rule creates the job for a push to the default branch that changes the
 # version manifest, as every release commit's does, and the script ends the
-# job, successfully, when `cutwater-released` says that the commit releases
+# job, successfully, when `cutwater-released` says that the pipeline releases
 # nothing. Off the default branch, as in a merge request that builds the same
 # files, the script does nothing.
 .cutwater-release:
@@ -429,7 +425,7 @@ cutwater-released:
         case "${CUTWATER_RELEASED:-}" in
           true) ;;
           false)
-            echo "this commit releases nothing, so this job has nothing to do"
+            echo "this pipeline releases nothing, so this job has nothing to do"
             exit 0
             ;;
           *)

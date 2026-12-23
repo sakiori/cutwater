@@ -23,10 +23,9 @@
 #   four targets are built, and cutwater-publish signs SHA256SUMS over their
 #   archives, publishes the crate, the npm packages and the archives, then
 #   tags the commit <version> and creates the GitLab Release. Any other
-#   default branch pipeline, a later commit's or one scheduled or started by
-#   hand or by the API, even on the release commit, builds, signs and stages
-#   nothing; its cutwater-publish checks that releases are published, and
-#   fails where one is not, as its files are missing.
+#   default branch pipeline builds, signs and stages nothing, and its
+#   cutwater-publish only checks the releases: README.md, Commands, states
+#   the rule under `cutwater publish`.
 # - A schedule of the default branch runs the flow's job advisories, so that
 #   a new RustSec advisory fails without a change.
 #
@@ -291,12 +290,8 @@ cutwater-goal:
     - !reference [.tools, before_script]
     - !reference [.cutwater-tool, before_script]
 
-# Publication takes the release archives, which only the push pipeline of the
-# release commit has, and signs their checksums; any other pipeline's
-# cutwater-publish stages nothing (stage-npm.sh) and only checks: it passes
-# where the release's tag and Release exist and fails where the release is
-# unpublished, as its assets are missing. npm publishes with the flow's
-# Node.js.
+# In the pipeline that releases, publication takes the release archives and
+# signs their checksums. npm publishes with the flow's Node.js.
 cutwater-publish:
   needs:
     - job: tool

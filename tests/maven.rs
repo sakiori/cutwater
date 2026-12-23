@@ -254,8 +254,7 @@ fn publish(maven: &Maven, repo: &Repo, gitlab: &GitLab) -> assert_cmd::Command {
     let mut command = maven.cutwater(repo);
     command
         .args(["publish", "--json"])
-        .env("GITLAB_CI", "true")
-        .env("CI_COMMIT_BRANCH", "main")
+        .envs(repo.push_pipeline())
         .env("CI_SERVER_URL", gitlab.url())
         .env("CI_PROJECT_ID", "7")
         .env("CUTWATER_GITLAB_TOKEN", TOKEN);
@@ -878,6 +877,25 @@ fn failed_release_build_is_not_taken_for_a_registry_without_an_answer() {
              job again helps only once it succeeds.",
         ))
         .stderr(contains("once the registries answer").not());
+    for mock in writes {
+        mock.assert();
+    }
+
+    // A nightly pipeline of the commit does not release it, so it builds
+    // nothing and asks for the version as a later commit's pipeline does.
+    let release = repo.git(&["rev-parse", "HEAD"]);
+    let mut gitlab = GitLab::new();
+    gitlab.no_tag("billing-v1.4.0");
+    gitlab.pipeline(&release, "failed");
+    let writes = gitlab.no_writes();
+    publish(&maven, &repo, &gitlab)
+        .env("CI_PIPELINE_SOURCE", "schedule")
+        .assert()
+        .code(1)
+        .stderr(contains(
+            "`billing` 1.4.0 is missing from the Maven repository `deploy` at ",
+        ))
+        .stderr(contains("release build failed").not());
     for mock in writes {
         mock.assert();
     }

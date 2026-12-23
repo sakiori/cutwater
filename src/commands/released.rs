@@ -1,6 +1,6 @@
-//! `released`: the units whose release commit is HEAD, which the pipeline
-//! of HEAD publishes, so that CI builds and signs a release only in that
-//! pipeline.
+//! `released`: the units whose release commit is HEAD, in a run that
+//! releases HEAD as `publish` does, so that CI builds and signs a release
+//! only in the pipeline that publishes it.
 
 use std::process::ExitCode;
 

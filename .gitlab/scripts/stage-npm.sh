@@ -6,25 +6,17 @@
 # the signed archives.
 #
 # The release merge request's pipeline always stages, for cutwater-goal.
-# Otherwise only the push pipeline of a commit that releases cutwater, as
-# `cutwater released` names it, stages: it alone builds the archives, and one
-# that is missing there fails it. Any other pipeline, a later commit's or one
-# scheduled or started by hand on the release commit, stages nothing; its
-# cutwater-publish passes where the release's tag and Release exist, and fails
-# where the release is unpublished, as the archives its assets name are
-# missing.
+# Otherwise only a pipeline that releases cutwater stages, as `cutwater
+# released` says by the rule in README.md, Commands: it alone builds the
+# archives, and one that is missing there fails it.
 #
 # usage: .gitlab/scripts/stage-npm.sh   (with cutwater on the PATH)
 set -eu
 
 if [ -z "${CI_MERGE_REQUEST_IID:-}" ]; then
-  if [ "${CI_PIPELINE_SOURCE:-}" != push ]; then
-    echo "a ${CI_PIPELINE_SOURCE:-local} pipeline builds no release files, so no npm package is staged"
-    exit 0
-  fi
   released=$(cutwater released)
   if [ -z "$released" ]; then
-    echo "this commit releases nothing, so no npm package is staged"
+    echo "this pipeline releases nothing, so no npm package is staged"
     exit 0
   fi
 fi

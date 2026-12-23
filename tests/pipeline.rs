@@ -95,7 +95,6 @@ impl Layout {
             .arg(script)
             .current_dir(self.root())
             .env_remove("CI_MERGE_REQUEST_IID")
-            .env_remove("CI_PIPELINE_SOURCE")
             .env("PATH", path)
             .envs(env.iter().copied())
             .output()
@@ -107,15 +106,16 @@ fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
-/// A later commit's default branch pipeline has no archives and publishes
+/// A default branch pipeline in which `cutwater released` names nothing, a
+/// later commit's or one that no push started, has no archives and publishes
 /// nothing: it stages nothing and passes, so that its cutwater-publish runs
 /// its checks.
 #[test]
 fn nothing_to_publish_stages_nothing() {
     let layout = Layout::new(Some(""));
-    let output = layout.stage(&[("CI_PIPELINE_SOURCE", "push")]);
+    let output = layout.stage(&[]);
     assert!(output.status.success(), "{}", text(&output.stderr));
-    assert!(text(&output.stdout).contains("this commit releases nothing"));
+    assert!(text(&output.stdout).contains("this pipeline releases nothing"));
     assert!(
         !layout
             .root()
@@ -128,7 +128,7 @@ fn nothing_to_publish_stages_nothing() {
 #[test]
 fn release_without_its_archives_fails() {
     let layout = Layout::new(Some("cutwater 0.1.0 cargo\\ncutwater-npm 0.1.0 npm\\n"));
-    let output = layout.stage(&[("CI_PIPELINE_SOURCE", "push")]);
+    let output = layout.stage(&[]);
     assert!(!output.status.success());
     assert!(
         text(&output.stderr)
@@ -136,34 +136,6 @@ fn release_without_its_archives_fails() {
         "{}",
         text(&output.stderr)
     );
-}
-
-/// A scheduled pipeline, or one started by hand or by the API, builds no
-/// release files even on the release commit, so it stages nothing and asks
-/// nothing; its cutwater-publish passes where the release is tagged and
-/// fails where it is not, as its assets are missing.
-#[test]
-fn pipeline_other_than_a_push_stages_nothing() {
-    let layout = Layout::new(None);
-    for source in ["schedule", "web", "api"] {
-        let output = layout.stage(&[("CI_PIPELINE_SOURCE", source)]);
-        assert!(
-            output.status.success(),
-            "{source}: {}",
-            text(&output.stderr)
-        );
-        assert!(
-            text(&output.stdout).contains(&format!("a {source} pipeline builds no release files")),
-            "{}",
-            text(&output.stdout)
-        );
-        assert!(
-            !layout
-                .root()
-                .join("npm/cutwater-bin-linux-x64/cutwater")
-                .exists()
-        );
-    }
 }
 
 /// The release merge request's pipeline always stages, without asking

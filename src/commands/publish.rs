@@ -1,13 +1,13 @@
-//! `publish`: publication from the release commit. In the pipeline of a
-//! unit's release commit it publishes, in the order of publication, what
+//! `publish`: publication from the release commit. In the push pipeline of
+//! a unit's release commit it publishes, in the order of publication, what
 //! the unit's registry lacks, waits for the registries to list all of it,
 //! uploads the unit's release assets, and then tags the release commit and
 //! creates the GitLab release of every unit, or fixed group with all its
 //! members, that its registry lists, whether this run published it or an
 //! earlier one. A unit that is not listed gets none and fails the run, and
-//! a later run completes the release. In the pipeline of any other commit
-//! it publishes and tags nothing, and checks that the earlier releases were
-//! published.
+//! a later run completes the release. In every other pipeline, one of
+//! another commit or one of the release commit that no push started, it
+//! publishes and tags nothing, and checks that the releases were published.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::process::ExitCode;
@@ -511,9 +511,18 @@ pub struct ReleasedHere {
 }
 
 /// HEAD and the units whose release commit it is, in the order of
-/// publication: the units the pipeline of HEAD publishes. Versions seeded
-/// by `init` have no release commit.
+/// publication: the units that `publish` releases in this run, none in a
+/// pipeline that does not release HEAD. Versions seeded by `init` have no
+/// release commit.
 pub fn released_here(repo: &Repository) -> Result<(String, Vec<ReleasedHere>)> {
+    let head = repo
+        .git
+        .commit("HEAD")?
+        .context("the repository has no commit at HEAD")?;
+    if let Some(reason) = super::why_not_releasing(&repo.config.default_branch, &head) {
+        eprintln!("Nothing is released here: {reason}.");
+        return Ok((head, Vec::new()));
+    }
     let run = Run::new(repo, true)?;
     let units = run
         .released
@@ -544,6 +553,9 @@ struct Run<'r> {
     /// was asked to sign.
     sign_with: Option<std::path::PathBuf>,
     head: String,
+    /// Why this run does not release HEAD, where it does not: it then
+    /// judges the releases of HEAD as those of any earlier commit.
+    not_releasing: Option<String>,
     timeout: Duration,
     released: Vec<Released>,
     owners: Vec<Owner>,
@@ -599,6 +611,7 @@ impl<'r> Run<'r> {
             dry_run,
             sign_with: None,
             head: head.clone(),
+            not_releasing: super::why_not_releasing(&repo.config.default_branch, &head),
             timeout: Duration::from_secs(repo.config.publish.registry_timeout),
             released: Vec::new(),
             owners: Vec::new(),
@@ -726,7 +739,9 @@ impl<'r> Run<'r> {
                     Severity::Violation,
                     format!(
                         "{lies}, but the tag does not exist; retry the `publish` job in the \
-                         pipeline of the release commit, which creates it"
+                         push pipeline of the release commit, which creates it, or, where that \
+                         pipeline cannot, {}",
+                        next_releases(&quoted(&members[..1]))
                     ),
                 );
                 continue;
@@ -764,6 +779,11 @@ impl<'r> Run<'r> {
         Ok(())
     }
 
+    /// Whether this run releases what `commit` releases.
+    fn releases(&self, commit: &str) -> bool {
+        self.not_releasing.is_none() && commit == self.head
+    }
+
     fn fail(&mut self, severity: Severity, message: String) {
         self.record.errors.push(message);
         self.severity = self.severity.max(Some(severity));
@@ -797,7 +817,13 @@ impl<'r> Run<'r> {
     }
 
     fn publish(&mut self, forge: &dyn Forge, clock: &dyn Clock, output: &Output) -> Result<()> {
-        output.say(&format!("Publishing from {}.", self.head))?;
+        output.say(&match &self.not_releasing {
+            None => format!("Publishing from {}.", self.head),
+            Some(reason) => format!(
+                "Checking the releases as of {}, and publishing nothing: {reason}.",
+                self.head
+            ),
+        })?;
         self.find_older(forge)?;
         for owner in &mut self.owners {
             owner.tagged = forge.tag(&owner.tag)?;
@@ -811,7 +837,7 @@ impl<'r> Run<'r> {
         let mut own_misplaced = false;
         for index in 0..self.owners.len() {
             let owner = &self.owners[index];
-            let is_own = owner.release_commit == self.head;
+            let is_own = self.releases(&owner.release_commit);
             if is_own {
                 own.push(index);
             } else {
@@ -837,14 +863,16 @@ impl<'r> Run<'r> {
         self.check_earlier(forge, &earlier)?;
         if own_misplaced {
             output.say("Nothing was published, uploaded or tagged.")?;
-        } else {
+        } else if self.not_releasing.is_none() {
             self.release(forge, clock, output, &own)?;
         }
         Ok(())
     }
 
-    /// Checks the releases of earlier commits: their registries must hold
-    /// them once their release commits' pipelines finished.
+    /// Checks the releases that this run does not make, those of earlier
+    /// commits and, in a pipeline that does not release HEAD, HEAD's: their
+    /// registries must hold them once their release commits' push pipelines
+    /// finished.
     fn check_earlier(&mut self, forge: &dyn Forge, earlier: &[usize]) -> Result<()> {
         let mut asked = Vec::new();
         for &owner in earlier {
@@ -865,28 +893,42 @@ impl<'r> Run<'r> {
         }
         let answers = self.ask_registries(&asked)?;
         let mut pipelines = BTreeMap::new();
+        // The tags that no pipeline creates, as each waits for the member
+        // named, whose release commit has no push pipeline.
+        let mut unmade = BTreeMap::new();
+        for (&member, answer) in asked.iter().zip(&answers) {
+            let unit = &self.released[member];
+            let commit = &unit.release_commit;
+            if !pipelines.contains_key(commit) {
+                let found = forge.push_pipeline(commit, &self.repo.config.default_branch)?;
+                pipelines.insert(commit.clone(), found);
+            }
+            if pipelines[commit].is_none()
+                && matches!(answer, Answer::Unlisted(_) | Answer::NoRegistry)
+            {
+                unmade.insert(unit.owner, unit.name.clone());
+            }
+        }
         for (member, answer) in asked.iter().copied().zip(answers) {
             let unit = &self.released[member];
             let commit = unit.release_commit.clone();
-            let pipeline = match pipelines.get(&commit) {
-                Some(pipeline) => pipeline,
-                None => {
-                    let found = forge.latest_pipeline(&commit, &self.repo.config.default_branch)?;
-                    pipelines.entry(commit.clone()).or_insert(found)
-                }
-            };
-            let retry = match pipeline {
-                Some(pipeline) => format!(
+            let pipeline = pipelines[&commit].as_ref();
+            let tag = self.owners[unit.owner].tag.clone();
+            let retry = match (pipeline, unmade.get(&unit.owner)) {
+                (None, _) => format!(
+                    "GitLab has no push pipeline with a job of that commit; {}",
+                    next_releases(&format!("`{}`", unit.name))
+                ),
+                (Some(_), Some(member)) => format!(
+                    "no pipeline can complete the release `{tag}`; {}",
+                    next_releases(&format!("`{member}`"))
+                ),
+                (Some(pipeline), None) => format!(
                     "retry the `publish` job of pipeline #{} of that commit: {}",
                     pipeline.id, pipeline.url
                 ),
-                None => "GitLab has no pipeline of that commit whose `publish` job could \
-                         publish it"
-                    .to_string(),
             };
-            let finished = pipeline.as_ref().is_none_or(|pipeline| pipeline.finished());
             let label = format!("`{}` {}", unit.name, unit.version);
-            let tag = self.owners[unit.owner].tag.clone();
             // What lacks the release: a registry, or, for a unit that has
             // none, GitLab itself.
             let (registry, missing, not_yet) = match answer {
@@ -935,19 +977,25 @@ impl<'r> Run<'r> {
                     continue;
                 }
             };
-            if finished {
-                self.fail(
+            match pipeline {
+                None => self.fail(
                     Severity::Violation,
                     format!(
-                        "{missing}, although the pipeline of its release commit {commit} \
+                        "{missing}, and only the push pipeline of its release commit {commit} \
+                         publishes it; {retry}"
+                    ),
+                ),
+                Some(pipeline) if pipeline.finished() => self.fail(
+                    Severity::Violation,
+                    format!(
+                        "{missing}, although the push pipeline of its release commit {commit} \
                          finished; {retry}"
                     ),
-                );
-            } else {
-                self.warn(format!(
-                    "{not_yet}; the pipeline of its release commit {commit} still runs and \
+                ),
+                Some(_) => self.warn(format!(
+                    "{not_yet}; the push pipeline of its release commit {commit} still runs and \
                      publishes it. If it fails, {retry}"
-                ));
+                )),
             }
             // A unit of a later release waits for a registry to hold this
             // one; nothing can depend on a unit that has none.
@@ -1002,9 +1050,9 @@ impl<'r> Run<'r> {
     /// they are all there is, so the release must also link every file of
     /// its asset patterns that its generic package holds, which must hold
     /// one for each pattern, and the checksums and the signature the package
-    /// holds; what a release lacks of that is kept for the report. The
-    /// release of this pipeline's commit must have the checksums, and the
-    /// signature where the run signs. Whether an earlier one was to be
+    /// holds; what a release lacks of that is kept for the report. A
+    /// release that this run makes must have the checksums, and the
+    /// signature where the run signs. Whether another one was to be
     /// signed only its own pipeline knew, and that pipeline creates no
     /// release before it uploaded every file.
     ///
@@ -1082,10 +1130,10 @@ impl<'r> Run<'r> {
                 ));
             }
         }
-        // The package that this pipeline writes the two files to. That of an
-        // earlier release followed the configuration of its commit, so there
-        // each package counts.
-        let home = if has_files && held.release_commit == self.head {
+        // The package that this run writes the two files to. That of a
+        // release it does not make followed the configuration of its commit,
+        // so there each package counts.
+        let home = if has_files && self.releases(&held.release_commit) {
             self.home(owner)
         } else {
             None
@@ -1393,7 +1441,7 @@ impl<'r> Run<'r> {
                 // hold later work than the release.
                 Answer::Unlisted(registry) => {
                     let message = format!(
-                        "`{}` {} is missing from {registry}, but only the pipeline of its \
+                        "`{}` {} is missing from {registry}, but only the push pipeline of its \
                          release commit {} publishes it",
                         unit.name, unit.version, unit.release_commit
                     );
@@ -1565,9 +1613,10 @@ impl<'r> Run<'r> {
                         Earlier::Missing => {
                             let reason = format!(
                                 "{label}, which it depends on, is missing from its registry; \
-                                 retry this job once the pipeline of its release commit {} \
-                                 published it",
-                                dependency.release_commit
+                                 retry this job once the push pipeline of its release commit {} \
+                                 published it, or, where that pipeline cannot, {}",
+                                dependency.release_commit,
+                                next_releases(&format!("`{blocker}`"))
                             );
                             left.insert(
                                 member,
@@ -1798,13 +1847,16 @@ impl<'r> Run<'r> {
             });
         }
         if !lacking.is_empty() {
+            let again = "run the job again, which publishes only what is still missing and creates \
+                         these tags and releases";
             let advice = if waits_for_earlier {
-                "once the pipelines of those release commits published the earlier releases, run \
-                 the job again, which publishes only what is still missing and creates these tags \
-                 and releases"
+                format!(
+                    "once the pipelines of those release commits published the earlier releases, \
+                     {again}; where one cannot publish its release, {}",
+                    next_releases("the unit of that release")
+                )
             } else {
-                "run the job again, which publishes only what is still missing and creates these \
-                 tags and releases"
+                again.to_string()
             };
             self.fail(
                 Severity::Trouble,
@@ -2210,9 +2262,9 @@ impl<'r> Run<'r> {
     }
 
     /// Asks each unit's registry whether it holds the unit's version, but
-    /// none about a unit that has no registry; for the units whose release
-    /// commit is HEAD, with the run's directory, in
-    /// which an adapter may build what their publication uploads.
+    /// none about a unit that has no registry; for the units that this run
+    /// releases, with the run's directory, in which an adapter may build
+    /// what their publication uploads.
     fn ask_registries(&mut self, members: &[usize]) -> Result<Vec<Answer>> {
         let mut answers: BTreeMap<usize, Answer> = members
             .iter()
@@ -2230,7 +2282,7 @@ impl<'r> Run<'r> {
                     let unit = &self.released[member];
                     !unit.no_registry
                         && unit.adapter == kind
-                        && (unit.release_commit == self.head) == own
+                        && self.releases(&unit.release_commit) == own
                 })
                 .collect();
             if asked.is_empty() {
@@ -2904,6 +2956,14 @@ enum Earlier {
     Unanswered(String),
 }
 
+/// What to do where no pipeline can complete the release of `unit`.
+fn next_releases(unit: &str) -> String {
+    format!(
+        "add a changeset for {unit} and for every unpublished unit released since that depends on \
+         it, directly or not, whose next releases take the place of these"
+    )
+}
+
 fn first(mut answers: Vec<Answer>) -> Option<Answer> {
     answers.pop()
 }
@@ -2988,7 +3048,7 @@ impl Left {
                 release_commit,
             } => format!(
                 "{label} was not published, as it waits for the earlier release {dependency}, \
-                 which only the pipeline of its release commit {release_commit} publishes"
+                 which only the push pipeline of its release commit {release_commit} publishes"
             ),
             Left::NoTime => format!(
                 "{label} was not published, as the job's timeout was less than five minutes away"

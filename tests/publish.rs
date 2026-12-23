@@ -86,8 +86,7 @@ fn publish_process(repo: &Repo, gitlab: &GitLab, registry: &Registry) -> std::pr
     command
         .arg("publish")
         .env("PATH", registry.path())
-        .env("GITLAB_CI", "true")
-        .env("CI_COMMIT_BRANCH", "main")
+        .envs(repo.push_pipeline())
         .env("CI_SERVER_URL", gitlab.url())
         .env("CI_PROJECT_ID", "7")
         .env("CUTWATER_GITLAB_TOKEN", TOKEN);
@@ -466,7 +465,7 @@ fn member_of_another_release_commit_is_not_published() {
         .code(1)
         .stderr(contains(format!(
             "`ui` 2.2.0 is missing from the npm registry the environment configures, but only the \
-             pipeline of its release commit {release} publishes it"
+             push pipeline of its release commit {release} publishes it"
         )));
     for write in writes {
         write.assert();
@@ -753,7 +752,7 @@ fn later_pipelines_publish_nothing() {
         .code(1)
         .stderr(contains(format!(
             "`api` 1.4.3 is missing from the npm registry the environment configures, although \
-             the pipeline of its release commit {release} finished; retry the `publish` job of \
+             the push pipeline of its release commit {release} finished; retry the `publish` job of \
              pipeline #41 of that commit: https://gitlab.example/acme/p/-/pipelines/41"
         )));
     for mock in writes {
@@ -774,7 +773,7 @@ fn later_pipelines_publish_nothing() {
         .success()
         .stderr(contains(format!(
             "warning: `api` 1.4.3 is not yet in the npm registry the environment configures; \
-             the pipeline of its release commit {release} still runs"
+             the push pipeline of its release commit {release} still runs"
         )));
 
     // Published, but not tagged.
@@ -794,6 +793,325 @@ fn later_pipelines_publish_nothing() {
     for mock in writes {
         mock.assert();
     }
+}
+
+/// A pipeline of the release commit other than its push pipeline, as a
+/// nightly one or one started by hand, does what a later commit's does: it
+/// publishes, uploads and tags nothing, and says which pipeline to repair.
+#[test]
+fn other_pipelines_of_the_release_commit_publish_nothing() {
+    let (repo, _, release) = workspace();
+    for source in ["schedule", "web", "api", "trigger", "parent_pipeline"] {
+        // The push pipeline failed before it published anything.
+        let registry = Registry::new(&[("core", &["1.0.0"]), ("api", &["1.4.2"])]);
+        let mut gitlab = GitLab::new();
+        gitlab.no_tag("core-v2.0.0");
+        gitlab.no_tag("api-v1.4.3");
+        gitlab.pipeline(&release, "failed");
+        let writes = gitlab.no_writes();
+        let assert = publish(&repo, &gitlab, &registry)
+            .arg("--json")
+            .env("CI_PIPELINE_SOURCE", source)
+            .assert()
+            .code(1)
+            .stderr(contains(format!("this is a `{source}` pipeline of `main`")))
+            .stderr(contains(format!(
+                "`api` 1.4.3 is missing from the npm registry the environment configures, \
+                 although the push pipeline of its release commit {release} finished; retry the \
+                 `publish` job of pipeline #41 of that commit: \
+                 https://gitlab.example/acme/p/-/pipelines/41"
+            )));
+        for mock in writes {
+            mock.assert();
+        }
+        assert_eq!(
+            states(&record(&assert.get_output().stdout)),
+            [pair("core", "missing"), pair("api", "missing")]
+        );
+        let queries = registry.queries();
+        assert!(!queries.contains("npm publish"), "{source}: {queries}");
+    }
+
+    // The push pipeline still runs, and publishes the rest.
+    let registry = Registry::new(&[("core", &["1.0.0", "2.0.0"]), ("api", &["1.4.2"])]);
+    let mut gitlab = GitLab::new();
+    gitlab.tag("core-v2.0.0", &release, true);
+    gitlab.no_tag("api-v1.4.3");
+    gitlab.pipeline(&release, "running");
+    let writes = gitlab.no_writes();
+    publish(&repo, &gitlab, &registry)
+        .env("CI_PIPELINE_SOURCE", "schedule")
+        .assert()
+        .success()
+        .stderr(contains(format!(
+            "the push pipeline of its release commit {release} still runs and publishes it"
+        )));
+    for mock in writes {
+        mock.assert();
+    }
+    assert!(!registry.queries().contains("npm publish"));
+
+    // The push pipeline released everything.
+    let mut gitlab = GitLab::new();
+    gitlab.tag("core-v2.0.0", &release, true);
+    gitlab.tag("api-v1.4.3", &release, true);
+    let writes = gitlab.no_writes();
+    publish(&repo, &gitlab, &registry)
+        .env("CI_PIPELINE_SOURCE", "schedule")
+        .assert()
+        .success();
+    for mock in writes {
+        mock.assert();
+    }
+}
+
+/// `released` follows the rule of `publish`: in GitLab CI it names the
+/// units in the push pipeline of the default branch alone.
+#[test]
+fn released_names_nothing_in_a_pipeline_that_publishes_nothing() {
+    let (repo, _, release) = workspace();
+    let released = |source: &str, branch: Option<&str>| {
+        let mut command = repo.cutwater();
+        command
+            .args(["released", "--json", "--dotenv", "released.env"])
+            .envs(repo.push_pipeline())
+            .env("CI_PIPELINE_SOURCE", source);
+        match branch {
+            Some(branch) => command.env("CI_COMMIT_BRANCH", branch),
+            None => command.env_remove("CI_COMMIT_BRANCH"),
+        };
+        let assert = command.assert().success();
+        let output = assert.get_output();
+        (
+            record(&output.stdout),
+            repo.read("released.env"),
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        )
+    };
+    let (record, dotenv, stderr) = released("push", Some("main"));
+    assert_eq!(record["units"].as_array().unwrap().len(), 2);
+    assert_eq!(dotenv, "CUTWATER_RELEASED=true\n");
+    assert_eq!(stderr, "");
+    for (source, branch, pipeline) in [
+        ("schedule", Some("main"), "a `schedule` pipeline of `main`"),
+        ("web", Some("main"), "a `web` pipeline of `main`"),
+        ("push", Some("feature"), "a `push` pipeline of `feature`"),
+        (
+            "merge_request_event",
+            None,
+            "a `merge_request_event` pipeline",
+        ),
+    ] {
+        let (record, dotenv, stderr) = released(source, branch);
+        assert_eq!(record, json!({"commit": release, "units": []}), "{source}");
+        assert_eq!(dotenv, "CUTWATER_RELEASED=false\n", "{source}");
+        assert!(stderr.contains(&format!("this is {pipeline}")), "{stderr}");
+    }
+}
+
+/// What a message says to do where no pipeline can publish `unit`.
+fn next_releases(unit: &str) -> String {
+    format!(
+        "add a changeset for `{unit}` and for every unpublished unit released since that depends \
+         on it, directly or not, whose next releases take the place of these"
+    )
+}
+
+/// GitLab keeps a push pipeline without jobs where it skipped the commit's
+/// pipeline, as after `[skip ci]`, or could not read its configuration:
+/// there is no job to run again, so only a next release helps.
+#[test]
+fn push_pipeline_without_jobs_is_not_the_one_to_repair() {
+    let (repo, _, release) = workspace();
+    repo.write("README.md", "later\n");
+    repo.commit("A later merge request");
+    let registry = Registry::new(&[("core", &["1.0.0"]), ("api", &["1.4.2"])]);
+    for status in ["skipped", "failed"] {
+        let mut gitlab = GitLab::new();
+        gitlab.no_tag("core-v2.0.0");
+        gitlab.no_tag("api-v1.4.3");
+        gitlab.pipeline_with_jobs(&release, status, "[]");
+        publish(&repo, &gitlab, &registry)
+            .assert()
+            .code(1)
+            .stderr(contains(format!(
+                "`api` 1.4.3 is missing from the npm registry the environment configures, and only \
+                 the push pipeline of its release commit {release} publishes it; GitLab has no \
+                 push pipeline with a job of that commit; {}",
+                next_releases("api")
+            )))
+            .stderr(contains("retry the `publish` job").not())
+            .stderr(contains("finished").not());
+    }
+
+    // GitLab calls a pipeline skipped also where all its jobs wait to be
+    // started by hand.
+    let mut gitlab = GitLab::new();
+    gitlab.no_tag("core-v2.0.0");
+    gitlab.no_tag("api-v1.4.3");
+    gitlab.pipeline(&release, "skipped");
+    publish(&repo, &gitlab, &registry)
+        .assert()
+        .code(1)
+        .stderr(contains("retry the `publish` job of pipeline #41"));
+}
+
+/// `core` was released by a commit without a push pipeline, and `api`, which
+/// depends on it, by a later commit, whose pipeline waits for that `core` for
+/// ever: the messages say to release both again, and doing so ends in a
+/// pipeline that passes.
+#[test]
+fn units_that_wait_for_a_release_no_pipeline_makes_need_a_release_too() {
+    let (repo, _, _) = workspace();
+    let release = |core: &str, api: &str| {
+        repo.write(
+            ".cutwater/versions.toml",
+            &released(&[("api", api), ("core", core)]),
+        );
+        for (unit, version, dependency) in
+            [("core", core, ""), ("api", api, "\"core\": \"^2.0.0\"")]
+        {
+            repo.write(
+                &format!("packages/{unit}/package.json"),
+                &package_json(unit, version, dependency),
+            );
+            repo.write(
+                &format!("packages/{unit}/CHANGELOG.md"),
+                &format!("# {unit}\n\n## {version}\n\n- Changed.\n"),
+            );
+        }
+        repo.commit("Release")
+    };
+    let core_release = release("2.1.0", "1.4.3");
+    let api_release = release("2.1.0", "1.4.4");
+    let registry = Registry::new(&[("core", &["2.0.0"]), ("api", &["1.4.3"])]);
+    let core_message = format!(
+        "`core` 2.1.0 is missing from the npm registry the environment configures, and only the \
+         push pipeline of its release commit {core_release} publishes it; GitLab has no push \
+         pipeline with a job of that commit; {}",
+        next_releases("core")
+    );
+
+    // The pipeline that released `api`.
+    let mut gitlab = GitLab::new();
+    gitlab.no_tag("core-v2.1.0");
+    gitlab.no_tag("api-v1.4.4");
+    gitlab.no_pipeline(&core_release);
+    let assert = publish(&repo, &gitlab, &registry)
+        .arg("--json")
+        .assert()
+        .code(2)
+        .stderr(contains(core_message.as_str()))
+        .stderr(contains(format!(
+            "`api` is not published, because `core` 2.1.0, which it depends on, is missing from \
+             its registry; retry this job once the push pipeline of its release commit \
+             {core_release} published it, or, where that pipeline cannot, {}",
+            next_releases("core")
+        )));
+    assert_eq!(
+        states(&record(&assert.get_output().stdout)),
+        [pair("core", "missing"), pair("api", "blocked")]
+    );
+
+    // A later commit's pipeline.
+    repo.write("README.md", "later\n");
+    repo.commit("A later merge request");
+    let mut gitlab = GitLab::new();
+    gitlab.no_tag("core-v2.1.0");
+    gitlab.no_tag("api-v1.4.4");
+    gitlab.no_pipeline(&core_release);
+    gitlab.pipeline(&api_release, "failed");
+    publish(&repo, &gitlab, &registry)
+        .assert()
+        .code(1)
+        .stderr(contains(core_message.as_str()));
+
+    // Both were released again.
+    let last = release("2.2.0", "1.5.0");
+    let mut gitlab = GitLab::new();
+    gitlab.no_tag("core-v2.2.0");
+    gitlab.no_tag("api-v1.5.0");
+    let (create, releases) = gitlab.releases();
+    publish(&repo, &gitlab, &registry).assert().success();
+    create.expect(2).assert();
+    for created in releases.json() {
+        assert_eq!(created["ref"], json!(last));
+    }
+}
+
+/// A fixed group is tagged once every member is published, so where the
+/// release commit of a missing one has no push pipeline, that of another,
+/// which a later edit of its entry made, completes nothing either.
+#[test]
+fn group_with_a_member_no_pipeline_can_publish_needs_a_release() {
+    let (repo, ui_release) = fixed_group();
+    let manifest = repo.read(".cutwater/versions.toml");
+    let edited = manifest.replace(
+        "\"web\" = { version = \"2.2.0\", tag = \"v2.2.0\" }",
+        "\"web\" = { version = \"2.2.0\", seeded = true }",
+    );
+    assert_ne!(edited, manifest);
+    repo.write(".cutwater/versions.toml", &edited);
+    repo.commit("Edit the entry");
+    repo.write(".cutwater/versions.toml", &manifest);
+    let web_release = repo.commit("Restore the entry");
+    repo.write("README.md", "later\n");
+    repo.commit("A later merge request");
+
+    let registry = Registry::new(&[("ui", &["2.1.0"]), ("web", &["2.1.0", "2.2.0"])]);
+    let mut gitlab = GitLab::new();
+    gitlab.no_tag("v2.2.0");
+    gitlab.no_pipeline(&ui_release);
+    gitlab.pipeline(&web_release, "failed");
+    publish(&repo, &gitlab, &registry)
+        .assert()
+        .code(1)
+        .stderr(contains(format!(
+            "`web` 2.2.0 is published, but its release commit {web_release} has no tag `v2.2.0` \
+             with a release yet; no pipeline can complete the release `v2.2.0`; {}",
+            next_releases("ui")
+        )))
+        .stderr(contains(format!(
+            "only the push pipeline of its release commit {ui_release} publishes it; GitLab has \
+             no push pipeline with a job of that commit; {}",
+            next_releases("ui")
+        )))
+        .stderr(contains("retry the `publish` job").not());
+}
+
+/// A job that checks out a release commit in the push pipeline of another
+/// commit does not release it: that pipeline built none of its files.
+#[test]
+fn push_pipeline_of_another_commit_does_not_release_the_checked_out_one() {
+    let (repo, _, release) = workspace();
+    let other = "0123456789abcdef0123456789abcdef01234567";
+    let registry = Registry::new(&[("core", &["1.0.0"]), ("api", &["1.4.2"])]);
+    let mut gitlab = GitLab::new();
+    gitlab.no_tag("core-v2.0.0");
+    gitlab.no_tag("api-v1.4.3");
+    gitlab.pipeline(&release, "failed");
+    let writes = gitlab.no_writes();
+    publish(&repo, &gitlab, &registry)
+        .env("CI_COMMIT_SHA", other)
+        .assert()
+        .code(1)
+        .stdout(contains(format!(
+            "this is the push pipeline of {other}, while {release} is checked out"
+        )))
+        .stderr(contains("retry the `publish` job of pipeline #41"));
+    for mock in writes {
+        mock.assert();
+    }
+    assert!(!registry.queries().contains("npm publish"));
+
+    repo.cutwater()
+        .arg("released")
+        .envs(repo.push_pipeline())
+        .env("CI_COMMIT_SHA", other)
+        .assert()
+        .success()
+        .stdout("")
+        .stderr(contains(format!("the push pipeline of {other}")));
 }
 
 #[test]
@@ -894,9 +1212,10 @@ fn maintenance_release_is_superseded_and_prerelease_takes_its_label() {
     );
 }
 
-/// A pipeline that built no assets, such as one started by hand on the
-/// release commit, publishes nothing while the release is unpublished, and
-/// passes once its tag and Release prove it published.
+/// A push pipeline of the release commit that has no assets, as when their
+/// artifacts expired before its jobs ran again, publishes nothing while the
+/// release is unpublished, and passes once its tag and Release prove it
+/// published.
 #[test]
 fn release_assets_missing_from_a_pipeline() {
     let repo = Repo::with(
@@ -1264,14 +1583,15 @@ fn dependent_waits_for_a_missing_earlier_release() {
             .stderr(contains("Would publish `api`").not())
             .stderr(contains(format!(
                 "`api` is not published, because `core` 2.0.0, which it depends on, is missing \
-                 from its registry; retry this job once the pipeline of its release commit \
-                 {first_release} published it"
+                 from its registry; retry this job once the push pipeline of its release commit \
+                 {first_release} published it, or, where that pipeline cannot, {}",
+                next_releases("core")
             )))
             // Running this job again alone does not complete the release.
             .stderr(contains(format!(
                 "the release of this commit is incomplete, and `api-v1.4.4` got no tag and no \
                  release: `api` 1.4.4 was not published, as it waits for the earlier release \
-                 `core` 2.0.0, which only the pipeline of its release commit {first_release} \
+                 `core` 2.0.0, which only the push pipeline of its release commit {first_release} \
                  publishes; once the pipelines of those release commits published the earlier \
                  releases, run the job again"
             )));

@@ -142,7 +142,7 @@ pub struct GroupShare {
     pub access: u32,
 }
 
-/// The newest pipeline of a commit.
+/// A pipeline of a commit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Pipeline {
     pub id: u64,
@@ -256,8 +256,11 @@ pub trait Forge {
     /// The release of a tag, `None` when it does not exist.
     fn release(&self, tag: &str) -> Result<Option<Release>>;
 
-    /// The newest pipeline of `commit` on `branch`.
-    fn latest_pipeline(&self, commit: &str, branch: &str) -> Result<Option<Pipeline>>;
+    /// The newest pipeline of `commit` that a push to `branch` started;
+    /// `None` also where that pipeline has no job, which GitLab keeps for a
+    /// commit whose pipeline was skipped, as by `[skip ci]`, or could not be
+    /// created, as with an invalid configuration.
+    fn push_pipeline(&self, commit: &str, branch: &str) -> Result<Option<Pipeline>>;
 
     /// The files of a version of a package in the generic package registry.
     fn package_files(&self, package: &str, version: &str) -> Result<Vec<PackageFile>>;

@@ -66,8 +66,7 @@ fn publish(repo: &Repo, gitlab: &GitLab, registry: &Registry) -> assert_cmd::Com
     command
         .arg("publish")
         .env("PATH", registry.path())
-        .env("GITLAB_CI", "true")
-        .env("CI_COMMIT_BRANCH", "main")
+        .envs(repo.push_pipeline())
         .env("CI_SERVER_URL", gitlab.url())
         .env("CI_PROJECT_ID", "7")
         .env("CI_PROJECT_PATH", "acme/cli")

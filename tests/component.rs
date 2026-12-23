@@ -594,10 +594,10 @@ fn released_job(dotenv: &str) -> Job {
     job
 }
 
-/// `cutwater-released` reports what `cutwater released --dotenv` writes in a
-/// push pipeline of the default branch.
+/// `cutwater-released` reports what `cutwater released --dotenv` writes in
+/// every pipeline of the default branch: the tool alone holds the rule.
 #[test]
-fn released_job_reports_the_tool_s_answer_in_a_push_pipeline() {
+fn released_job_reports_the_tool_s_answer() {
     let jobs = jobs();
     let released = &jobs["cutwater-released"];
     assert_eq!(released["extends"], ".cutwater-tool");
@@ -612,10 +612,7 @@ fn released_job_reports_the_tool_s_answer_in_a_push_pipeline() {
     let answer =
         "CUTWATER_RELEASED=true\nCUTWATER_RELEASED_VERSION=1.4.0\nCUTWATER_RELEASED_TAG=v1.4.0\n";
     let job = released_job(&answer.replace('\n', "\\n"));
-    let output = job.run(
-        &script("cutwater-released"),
-        &[("CI_PIPELINE_SOURCE", "push")],
-    );
+    let output = job.run(&script("cutwater-released"), &[]);
     assert_success(&output);
     assert_eq!(
         std::fs::read_to_string(job.path("project").join(file)).unwrap(),
@@ -634,36 +631,8 @@ fn released_job_reports_the_tool_s_answer_in_a_push_pipeline() {
 fn released_job_fails_when_the_tool_fails() {
     let job = Job::new();
     job.fake("cutwater", "exit 2\n");
-    let output = job.run(
-        &script("cutwater-released"),
-        &[("CI_PIPELINE_SOURCE", "push")],
-    );
+    let output = job.run(&script("cutwater-released"), &[]);
     assert!(!output.status.success(), "{}", stdout(&output));
-}
-
-/// A scheduled pipeline, or one started by hand or by the API, releases
-/// nothing, even on a release commit: the job does not ask the tool.
-#[test]
-fn released_job_reports_false_in_a_pipeline_that_is_not_a_push() {
-    for source in ["web", "api", "schedule"] {
-        let job = released_job("CUTWATER_RELEASED=true\\n");
-        let output = job.run(
-            &script("cutwater-released"),
-            &[("CI_PIPELINE_SOURCE", source)],
-        );
-        assert_success(&output);
-        assert_eq!(
-            std::fs::read_to_string(job.path("project/cutwater-released.env")).unwrap(),
-            "CUTWATER_RELEASED=false\n",
-            "{source}"
-        );
-        assert!(!job.path("log").exists(), "{source}: cutwater ran");
-        assert!(
-            stdout(&output).contains(&format!("this is a {source} pipeline")),
-            "{}",
-            stdout(&output)
-        );
-    }
 }
 
 /// The script of `.cutwater-release`, followed by the work of the job that
@@ -688,7 +657,7 @@ fn guarded(branch: Option<&str>, released: Option<&str>) -> Output {
 }
 
 /// On the default branch the guard lets the job of a release commit work,
-/// ends the job of any other commit successfully, and fails a job that the
+/// ends the job of any other pipeline successfully, and fails a job that the
 /// report of `cutwater-released` did not reach, naming what it lacks.
 #[test]
 fn release_guard_decides_on_the_default_branch() {
@@ -700,7 +669,7 @@ fn release_guard_decides_on_the_default_branch() {
     assert_success(&output);
     assert_eq!(
         stdout(&output),
-        "this commit releases nothing, so this job has nothing to do\n"
+        "this pipeline releases nothing, so this job has nothing to do\n"
     );
 
     for released in [None, Some("yes")] {

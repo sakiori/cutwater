@@ -10,7 +10,7 @@ use std::process::Command;
 
 /// The GitLab CI variables and tokens the tool reads, which the tests set
 /// themselves.
-const CI_VARIABLES: [&str; 16] = [
+const CI_VARIABLES: [&str; 18] = [
     "CI_MERGE_REQUEST_DIFF_BASE_SHA",
     "CI_MERGE_REQUEST_TARGET_BRANCH_SHA",
     "CI_MERGE_REQUEST_SOURCE_BRANCH_SHA",
@@ -21,6 +21,8 @@ const CI_VARIABLES: [&str; 16] = [
     "CI_PROJECT_ID",
     "GITLAB_CI",
     "CI_COMMIT_BRANCH",
+    "CI_COMMIT_SHA",
+    "CI_PIPELINE_SOURCE",
     "CI_SERVER_URL",
     "CI_SERVER_TLS_CA_FILE",
     "CI_JOB_TOKEN",
@@ -147,6 +149,16 @@ impl Repo {
             String::from_utf8_lossy(&out.stderr)
         );
         String::from_utf8(out.stdout).unwrap().trim().to_string()
+    }
+
+    /// The variables GitLab CI sets in the push pipeline of HEAD on `main`.
+    pub fn push_pipeline(&self) -> [(&'static str, String); 4] {
+        [
+            ("GITLAB_CI", "true".to_string()),
+            ("CI_COMMIT_BRANCH", "main".to_string()),
+            ("CI_PIPELINE_SOURCE", "push".to_string()),
+            ("CI_COMMIT_SHA", self.git(&["rev-parse", "HEAD"])),
+        ]
     }
 
     /// Commits every change and returns the commit's name.

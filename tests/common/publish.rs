@@ -158,16 +158,38 @@ impl GitLab {
         }
     }
 
+    /// The push pipeline #41 of `commit`, the only one the tool is to ask
+    /// for, which has a job.
     pub fn pipeline(&mut self, commit: &str, status: &str) -> Mock {
+        self.pipeline_with_jobs(commit, status, r#"[{"id": 411, "name": "publish"}]"#)
+    }
+
+    /// [`GitLab::pipeline`] with `jobs` as its jobs, which are none where
+    /// GitLab skipped the pipeline or could not read its configuration.
+    pub fn pipeline_with_jobs(&mut self, commit: &str, status: &str, jobs: &str) -> Mock {
+        self.get("/api/v4/projects/7/pipelines/41/jobs", jobs);
         self.server
             .mock("GET", "/api/v4/projects/7/pipelines")
             .match_query(Matcher::AllOf(vec![
                 Matcher::UrlEncoded("sha".into(), commit.into()),
                 Matcher::UrlEncoded("ref".into(), "main".into()),
+                Matcher::UrlEncoded("source".into(), "push".into()),
             ]))
             .with_body(format!(
                 r#"[{{"id": 41, "status": "{status}", "web_url": "https://gitlab.example/acme/p/-/pipelines/41"}}]"#
             ))
+            .create()
+    }
+
+    /// GitLab has no push pipeline of `commit`.
+    pub fn no_pipeline(&mut self, commit: &str) -> Mock {
+        self.server
+            .mock("GET", "/api/v4/projects/7/pipelines")
+            .match_query(Matcher::AllOf(vec![
+                Matcher::UrlEncoded("sha".into(), commit.into()),
+                Matcher::UrlEncoded("source".into(), "push".into()),
+            ]))
+            .with_body("[]")
             .create()
     }
 

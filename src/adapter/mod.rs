@@ -555,8 +555,8 @@ pub struct PublishedRequest {
     /// The released version of every unit of the repository, as the
     /// manifest holds it; empty where none is known yet, as in `init`.
     pub released: Vec<VersionWrite>,
-    /// The run's directory, as publication has it, when the working tree is
-    /// the release commit of the versions asked about: an adapter may build
+    /// The run's directory, as publication has it, when the run releases the
+    /// versions asked about from the working tree: an adapter may build
     /// them there to tell what their publication uploads.
     pub work: Option<PathBuf>,
 }

@@ -55,16 +55,17 @@ enum Command {
     /// room for the release, and what would be published passes the
     /// adapters' checks; then run the repository checks.
     Goal(GoalArgs),
-    /// Publish the release, in a pipeline of the default branch: in the
+    /// Publish the release, in a pipeline of the default branch: in the push
     /// pipeline of a unit's release commit, publish what its registry lacks
     /// in dependency order, upload its release assets and their SHA256SUMS,
-    /// then tag the release commit and create the GitLab release; in later
-    /// pipelines, check that earlier releases were published.
+    /// then tag the release commit and create the GitLab release; in every
+    /// other pipeline, check that the releases were published.
     Publish(PublishArgs),
     /// Name the units this commit releases: those whose release commit is
-    /// HEAD, which the pipeline of this commit publishes, one per line with
-    /// its version and adapter. Reaches neither GitLab nor any registry; a
-    /// shallow clone is deepened from `origin` as `publish` deepens it.
+    /// HEAD, one per line with its version and adapter; none in a GitLab CI
+    /// pipeline in which `publish` releases nothing. Reaches neither GitLab
+    /// nor any registry; a shallow clone is deepened from `origin` as
+    /// `publish` deepens it.
     Released(ReleasedArgs),
 }
 

@@ -39,18 +39,40 @@ fn quoted<T: AsRef<str>>(names: impl IntoIterator<Item = T>) -> String {
         .join(", ")
 }
 
-/// The variables GitLab CI sets for the branch of a branch pipeline.
-const COMMIT_BRANCH_VARIABLE: &str = "CI_COMMIT_BRANCH";
-const GITLAB_CI_VARIABLE: &str = "GITLAB_CI";
+/// The value of an environment variable that is set and not empty.
+fn variable(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|value| !value.is_empty())
+}
+
+/// What GitLab CI says of the pipeline this run is in.
+struct CiPipeline {
+    /// What started the pipeline; a job that is run again keeps it.
+    source: Option<String>,
+    /// The branch of a branch pipeline.
+    branch: Option<String>,
+    /// The commit the pipeline is of, whatever its jobs check out.
+    commit: Option<String>,
+}
+
+impl CiPipeline {
+    /// `None` outside GitLab CI.
+    fn current() -> Option<CiPipeline> {
+        variable("GITLAB_CI")?;
+        Some(CiPipeline {
+            source: variable("CI_PIPELINE_SOURCE"),
+            branch: variable("CI_COMMIT_BRANCH"),
+            commit: variable("CI_COMMIT_SHA"),
+        })
+    }
+}
 
 /// Refuses to run `command` in a GitLab CI pipeline of anything but the
 /// default branch.
 pub fn check_pipeline(command: &str, default_branch: &str) -> Result<()> {
-    let variable = |name: &str| std::env::var(name).ok().filter(|value| !value.is_empty());
-    if variable(GITLAB_CI_VARIABLE).is_none() {
+    let Some(pipeline) = CiPipeline::current() else {
         return Ok(());
-    }
-    match variable(COMMIT_BRANCH_VARIABLE) {
+    };
+    match pipeline.branch {
         Some(branch) if branch == default_branch => Ok(()),
         Some(branch) => anyhow::bail!(
             "`{command}` runs in pipelines of the default branch `{default_branch}`, but this \
@@ -61,6 +83,35 @@ pub fn check_pipeline(command: &str, default_branch: &str) -> Result<()> {
              pipeline is not a branch pipeline"
         ),
     }
+}
+
+/// Why this run does not release `head`, the commit at HEAD, also where it
+/// is a release commit; `None` where it does. The one rule of `released` and
+/// `publish`: in GitLab CI a commit is released by its own push pipeline of
+/// the default branch alone, as the project's jobs build the files of a
+/// release only there. Outside GitLab CI whoever runs the command decides.
+fn why_not_releasing(default_branch: &str, head: &str) -> Option<String> {
+    let CiPipeline {
+        source,
+        branch,
+        commit,
+    } = CiPipeline::current()?;
+    let push = source.as_deref() == Some("push") && branch.as_deref() == Some(default_branch);
+    let pipeline = match (source, branch, commit) {
+        (_, _, Some(commit)) if push && commit == head => return None,
+        (_, _, Some(commit)) if push => {
+            format!("this is the push pipeline of {commit}, while {head} is checked out")
+        }
+        (_, _, None) if push => {
+            "CI_COMMIT_SHA does not say which commit this pipeline is of".to_string()
+        }
+        (Some(source), Some(branch), _) => format!("this is a `{source}` pipeline of `{branch}`"),
+        (Some(source), None, _) => format!("this is a `{source}` pipeline"),
+        (None, _, _) => "CI_PIPELINE_SOURCE does not say what this pipeline is".to_string(),
+    };
+    Some(format!(
+        "only the push pipeline of a commit of `{default_branch}` releases it, and {pipeline}"
+    ))
 }
 
 /// The release branch that the CI component's rules assume, from its
