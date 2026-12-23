@@ -20,15 +20,12 @@ fn manifest(entries: &[(&str, &str)]) -> String {
 }
 
 fn find(repo: &Repo, units: &[&str]) -> Vec<(String, String)> {
-    let releases = releases(repo, units);
-    assert!(releases.older.is_empty());
-    releases.commits.into_iter().collect()
-}
-
-fn releases(repo: &Repo, units: &[&str]) -> release_commit::Releases {
     let git = Git::discover(repo.path()).unwrap();
     let units: Vec<String> = units.iter().map(ToString::to_string).collect();
-    release_commit::find(&git, "main", &units).unwrap()
+    release_commit::find(&git, "main", &units)
+        .unwrap()
+        .into_iter()
+        .collect()
 }
 
 fn pair(unit: &str, commit: &str) -> (String, String) {

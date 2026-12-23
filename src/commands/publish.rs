@@ -31,7 +31,7 @@ use crate::forge::gitlab::{BotCommand, Connection, GitLab};
 use crate::forge::{Forge, NewRelease, PackageFile, Release, ReleaseLink};
 use crate::manifest::{MANIFEST_FILE, Manifest};
 use crate::plan;
-use crate::release_commit::{self, Told};
+use crate::release_commit;
 use crate::signature::Signer;
 use crate::units;
 
@@ -48,7 +48,7 @@ pub fn run(args: &PublishArgs) -> Result<ExitCode> {
     let output = Output { json: args.json };
     let mut run = Run::new(&repo, args.dry_run)?;
     run.sign_with = args.sign_with.clone();
-    if run.released.is_empty() && run.older.is_empty() {
+    if run.released.is_empty() {
         output.say("No unit has a released version to publish.")?;
         return run.finish(&output);
     }
@@ -551,11 +551,6 @@ struct Run<'r> {
     timeout: Duration,
     released: Vec<Released>,
     owners: Vec<Owner>,
-    /// The units whose release commit the history does not tell, each with
-    /// its tag, which does: the commit held as their release commit is the
-    /// one before which it lies, until [`Run::find_older`] asks for the
-    /// tags. None of them is released by HEAD.
-    older: Vec<(String, Released)>,
     /// The units each unit depends on for publication.
     dependencies: BTreeMap<String, BTreeSet<String>>,
     /// The units of earlier releases whose registries lack their released
@@ -607,7 +602,6 @@ impl<'r> Run<'r> {
             timeout: Duration::from_secs(repo.config.publish.registry_timeout),
             released: Vec::new(),
             owners: Vec::new(),
-            older: Vec::new(),
             dependencies,
             unavailable: BTreeMap::new(),
             versions: manifest
@@ -657,24 +651,16 @@ impl<'r> Run<'r> {
                 .tag
                 .clone()
                 .with_context(|| format!("the version manifest has no tag for {name}"))?;
-            let (older, commit) = match releases.older.get(name) {
-                Some(before) => (true, before),
-                None => (false, &releases.commits[name]),
-            };
             let released = Released {
                 name: name.clone(),
                 path: unit.path.clone(),
                 adapter: unit.adapter,
                 version: entry.version.to_string(),
-                release_commit: commit.clone(),
+                release_commit: releases[name].clone(),
                 owner: 0,
                 no_registry: inspected.no_registry.contains(name),
             };
-            if older {
-                run.older.push((tag, released));
-            } else {
-                run.add(tag, released)?;
-            }
+            run.add(tag, released)?;
         }
         Ok(run)
     }
@@ -706,68 +692,6 @@ impl<'r> Run<'r> {
         self.owners[owner].members.push(self.released.len());
         unit.owner = owner;
         self.released.push(unit);
-        Ok(())
-    }
-
-    /// Adds the units that were released before the manifest's history can
-    /// be read, each by the commit its tag points at. Without the tag
-    /// nothing tells the release, and a tag on a commit that cannot be the
-    /// release's, as [`release_commit::judge`] finds, fails.
-    fn find_older(&mut self, forge: &dyn Forge) -> Result<()> {
-        let mut tags: BTreeMap<String, Vec<Released>> = BTreeMap::new();
-        for (tag, unit) in std::mem::take(&mut self.older) {
-            tags.entry(tag).or_default().push(unit);
-        }
-        for (tag, units) in tags {
-            let before = units[0].release_commit.clone();
-            let members: Vec<String> = units.iter().map(|unit| unit.name.clone()).collect();
-            let names = quoted(&members);
-            let lies = format!(
-                "the release of {names} lies before the commit {before}, where this version of \
-                 cutwater cannot read {MANIFEST_FILE}, so its tag `{tag}` alone tells its commit"
-            );
-            let Some(tagged) = forge.tag(&tag)? else {
-                self.fail(
-                    Severity::Violation,
-                    format!(
-                        "{lies}, but the tag does not exist; retry the `publish` job in the \
-                         push pipeline of the release commit, which creates it, or, where that \
-                         pipeline cannot, {}",
-                        next_releases(&quoted(&members[..1]))
-                    ),
-                );
-                continue;
-            };
-            let branch = &self.repo.config.default_branch;
-            let told =
-                release_commit::judge(&self.repo.git, branch, &before, &tag, &tagged, &members)?;
-            let problem = match told {
-                Told::Release => None,
-                Told::Later => Some("comes later".to_string()),
-                Told::Other => Some(format!(
-                    "is not the commit that brought this release to `{branch}`"
-                )),
-            };
-            if let Some(problem) = problem {
-                self.fail(
-                    Severity::Violation,
-                    format!(
-                        "{lies}, but the tag points at {tagged}, which {problem}; tags are \
-                         never moved, so delete or rename it on GitLab if it is wrong"
-                    ),
-                );
-                continue;
-            }
-            for unit in units {
-                self.add(
-                    tag.clone(),
-                    Released {
-                        release_commit: tagged.clone(),
-                        ..unit
-                    },
-                )?;
-            }
-        }
         Ok(())
     }
 
@@ -816,7 +740,6 @@ impl<'r> Run<'r> {
                 self.head
             ),
         })?;
-        self.find_older(forge)?;
         for owner in &mut self.owners {
             owner.tagged = forge.tag(&owner.tag)?;
             owner.release = match owner.tagged {

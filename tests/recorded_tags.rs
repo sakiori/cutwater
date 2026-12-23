@@ -1,8 +1,9 @@
 //! The version manifest records the tag of each unit's release, so the
 //! settings that name tags may change at any time: the released version
 //! stays released under the tag it has, and the next release gets the new
-//! name. A manifest that this version of the tool cannot read, somewhere in
-//! the history or in the base of a merge request, stops neither.
+//! name. A manifest that this version of the tool cannot read stops neither
+//! where a merge request restored it; a release that lies before one needs
+//! the unit's next release.
 
 mod common;
 
@@ -246,69 +247,96 @@ fn settings_that_name_tags_change_freely() {
     }
 }
 
-/// A repository whose unit `a` was released as `v1.0.0`, tagged where
-/// `tagged`, by a tool that wrote another manifest, and whose next commit
-/// writes the manifest that this one reads. Returns the release commit and
-/// the one that converts the manifest.
-fn converted(tagged: bool) -> (Repo, String, String) {
-    let repo = repository(&settings(&[("a", PLAIN)], &[]), "[units]\na = \"0.9.0\"\n");
-    repo.write(MANIFEST, "[units]\na = \"1.0.0\"\n");
-    let release = repo.commit("Release");
-    if tagged {
-        repo.git(&["tag", "v1.0.0"]);
-    }
+/// The releases that an earlier version of the tool wrote into a manifest
+/// that this one cannot read have no commit that tells them: the commit that
+/// rewrites the entries changes them all and is none of their releases. The
+/// next releases of the units have one.
+#[test]
+fn release_before_a_manifest_that_cannot_be_read_needs_the_next_release() {
+    let settings = settings(&[("a", OWN), ("b", OWN)], &[]);
+    let repo = repository(&settings, "[units]\na = \"0.9.0\"\nb = \"0.9.0\"\n");
+    repo.write(MANIFEST, "[units]\na = \"1.0.0\"\nb = \"1.0.0\"\n");
+    let earlier = repo.commit("Release");
+    repo.git(&["tag", "a-v1.0.0", &earlier]);
+    repo.git(&["tag", "b-v1.0.0", &earlier]);
+    repo.write(MANIFEST, &manifest(&[("a", "a-v1.0.0"), ("b", "b-v1.0.0")]));
+    let rewritten = repo.commit("Rewrite the manifest");
     repo.write("README.md", "later\n");
     repo.commit("Later work");
-    repo.write(MANIFEST, &manifest(&[("a", "v1.0.0")]));
-    let conversion = repo.commit("Convert the manifest");
-    (repo, release, conversion)
-}
 
-/// The commit that makes the manifest readable changes every entry and
-/// releases nothing: the tag tells the release commit of what was released
-/// before it, and the next release goes on from there.
-#[test]
-fn release_before_a_manifest_that_can_be_read_is_told_by_its_tag() {
-    let (repo, commit, _) = converted(true);
-    let released = || {
-        let assert = repo.cutwater().arg("released").assert().success();
-        String::from_utf8_lossy(&assert.get_output().stdout).into_owned()
-    };
-    assert_eq!(released(), "");
-    published(&repo, &commit, &["v1.0.0"]);
-    repo.write("README.md", "even later\n");
-    repo.commit("Even later work");
-    published(&repo, &commit, &["v1.0.0"]);
-
-    // The next release has a release commit that the history tells, so a
-    // tag elsewhere is not taken for it.
-    repo.write(".changeset/next.md", "---\n\"a\": minor\n---\n\nAdd.\n");
-    repo.cutwater().arg("version").assert().success();
-    let next = repo.commit("Release");
-    assert_eq!(released(), "a 1.1.0 none\n");
-    for later in [false, true] {
-        if later {
-            repo.write("README.md", "after the release\n");
-            repo.commit("Work after the release");
-        }
+    let untold = format!(
+        "cannot tell the release commit of a, b: the release lies before the commit {rewritten}, \
+         where this version of cutwater cannot read .cutwater/versions.toml; add one changeset \
+         that names each of these units, and every unit released since that commit whose release \
+         is not finished"
+    );
+    let shallow = Repo::clone_of(&repo, &["--depth=1", "--branch=main"]);
+    for clone in [&repo, &shallow] {
         let mut gitlab = GitLab::new();
-        gitlab.tag("v1.1.0", &commit, true);
-        gitlab.pipeline(&next, "success");
         let writes = gitlab.no_writes();
-        publish(&repo, &gitlab).code(1).stderr(contains(format!(
-            "the tag `v1.1.0` points at {commit}, but the release commit of `a` is {next}"
-        )));
+        clone
+            .cutwater()
+            .arg("released")
+            .assert()
+            .code(2)
+            .stdout("")
+            .stderr(contains(untold.as_str()));
+        publish(clone, &gitlab)
+            .code(2)
+            .stderr(contains(untold.as_str()));
         for write in writes {
             write.assert();
         }
     }
+
+    repo.write(
+        ".changeset/next.md",
+        "---\n\"a\": patch\n\"b\": patch\n---\n\nRelease again.\n",
+    );
+    repo.cutwater().arg("version").assert().success();
+    repo.commit("Release");
+    repo.cutwater()
+        .arg("released")
+        .assert()
+        .success()
+        .stdout("a 1.0.1 none\nb 1.0.1 none\n");
+}
+
+/// Such a unit also stops the release of another one that was released after
+/// the manifest was rewritten. Its pipeline cannot finish that release, and
+/// one changeset for both brings the releases of both.
+#[test]
+fn unit_without_a_release_commit_stops_the_release_of_another_until_both_are_released() {
+    let settings = settings(&[("a", OWN), ("b", OWN)], &[]);
+    let repo = repository(&settings, "[units]\na = \"1.0.0\"\nb = \"1.0.0\"\n");
+    repo.write(MANIFEST, &manifest(&[("a", "a-v1.0.0"), ("b", "b-v1.0.0")]));
+    repo.commit("Rewrite the manifest");
+    let release = |units: &str| {
+        repo.write(
+            ".changeset/next.md",
+            &format!("---\n{units}---\n\nA change.\n"),
+        );
+        repo.cutwater().arg("version").assert().success();
+        repo.commit("Release");
+        repo.cutwater().arg("released").assert()
+    };
+    release("\"a\": minor\n")
+        .code(2)
+        .stdout("")
+        .stderr(contains("cannot tell the release commit of b:"));
+    let both = release("\"a\": patch\n\"b\": patch\n").success();
+    let named = String::from_utf8(both.get_output().stdout.clone()).unwrap();
+    assert!(
+        named.contains("1.1.1") && named.contains("1.0.1"),
+        "{named}"
+    );
 }
 
 /// Merge requests that break the manifest in one commit and restore it in
 /// the next leave its entries as they were, so `check` says nothing. The
-/// tag then tells the release commit, and that commit's own manifest
-/// confirms it: a tag anywhere else is still not taken for the release,
-/// also in a shallow clone, whose history is deepened as far as it takes.
+/// release commit lies before them and stays the release commit, also in a
+/// shallow clone, whose history is deepened as far as it takes: a tag
+/// anywhere else is not taken for the release.
 #[test]
 fn broken_and_restored_manifest_keeps_the_guard_against_a_misplaced_tag() {
     let repo = repository(
@@ -357,64 +385,19 @@ fn broken_and_restored_manifest_keeps_the_guard_against_a_misplaced_tag() {
         for clone in [None, Some(shallow())] {
             let mut gitlab = GitLab::new();
             gitlab.tag("v1.0.0", tagged, true);
+            gitlab.pipeline(&release, "success");
             let writes = gitlab.no_writes();
             publish(clone.as_ref().unwrap_or(&repo), &gitlab)
                 .code(1)
-                .stderr(contains(format!("the tag points at {tagged}, which")));
+                .stderr(contains(format!(
+                    "the tag `v1.0.0` points at {tagged}, but the release commit of `a` is \
+                     {release}"
+                )));
             for write in writes {
                 write.assert();
             }
         }
     }
-}
-
-/// A manifest mended with another tag of the same release still names it.
-#[test]
-fn manifest_mended_with_another_tag_of_the_release_keeps_the_release() {
-    let repo = repository(
-        &settings(&[("a", PLAIN)], &[]),
-        "[units]\na = { version = \"0.9.0\", tag = \"v0.9.0\" }\n",
-    );
-    repo.write(MANIFEST, &manifest(&[("a", "v1.0.0")]));
-    let release = repo.commit("Release");
-    repo.git(&["tag", "v1.0.0", &release]);
-    repo.git(&["tag", "a-v1.0.0", &release]);
-    repo.write(MANIFEST, "<<<<<<< HEAD\n");
-    repo.commit("Break the manifest");
-    repo.write(MANIFEST, &manifest(&[("a", "a-v1.0.0")]));
-    repo.commit("Mend the manifest");
-    published(&repo, &release, &["a-v1.0.0"]);
-}
-
-/// Without its tag nothing tells the release, and a tag that stands on the
-/// commit that made the manifest readable, or after it, is not the
-/// release's: both fail, and nothing is published from the wrong commit.
-#[test]
-fn release_before_a_manifest_that_can_be_read_needs_its_tag() {
-    let (repo, _, conversion) = converted(false);
-    let lies = format!(
-        "the release of `a` lies before the commit {conversion}, where this version of cutwater \
-         cannot read .cutwater/versions.toml, so its tag `v1.0.0` alone tells its commit, but"
-    );
-    let run = |tagged: Option<&str>, problem: &str| {
-        let mut gitlab = GitLab::new();
-        match tagged {
-            Some(commit) => gitlab.tag("v1.0.0", commit, true),
-            None => drop(gitlab.no_tag("v1.0.0")),
-        }
-        let writes = gitlab.no_writes();
-        publish(&repo, &gitlab)
-            .code(1)
-            .stderr(contains(format!("{lies} {problem}")));
-        for write in writes {
-            write.assert();
-        }
-    };
-    run(None, "the tag does not exist; retry the `publish` job");
-    run(
-        Some(&conversion),
-        &format!("the tag points at {conversion}, which comes later"),
-    );
 }
 
 /// A base whose manifest cannot be read has nothing to compare with, so the
