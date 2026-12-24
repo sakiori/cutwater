@@ -64,7 +64,7 @@
 # any other merge request, which only check the build, go through it.
 
 include:
-  - component: gitlab.com/sakiori-oss/ci/pipeline@0.15.0
+  - component: gitlab.com/sakiori-oss/ci/pipeline@0.16.0
     inputs:
       skip:
         # Merge request pipelines, the default branch's pushes and schedules,
@@ -76,17 +76,17 @@ include:
           when: never
         - if: $CI_COMMIT_BRANCH && $CI_COMMIT_BRANCH != $CI_DEFAULT_BRANCH && $CI_PIPELINE_SOURCE =~ /^(push|schedule)$/
           when: never
-  - component: gitlab.com/sakiori-oss/ci/rust@0.15.0
-  - component: gitlab.com/sakiori-oss/ci/rust-checks@0.15.0
+  - component: gitlab.com/sakiori-oss/ci/rust@0.16.0
+  - component: gitlab.com/sakiori-oss/ci/rust-checks@0.16.0
     inputs:
       # The tests run npm, pnpm and cargo, as the tool does for npm and Cargo
       # units.
       test-tools: [node, pnpm]
-  - component: gitlab.com/sakiori-oss/ci/ci-scripts@0.15.0
-  - component: gitlab.com/sakiori-oss/ci/tools@0.15.0
+  - component: gitlab.com/sakiori-oss/ci/ci-scripts@0.16.0
+  - component: gitlab.com/sakiori-oss/ci/tools@0.16.0
   # The jobs archives-linux and archives-macos, which leave the release
   # archives in dist/.
-  - component: gitlab.com/sakiori-oss/ci/rust-archives@0.15.0
+  - component: gitlab.com/sakiori-oss/ci/rust-archives@0.16.0
   # The CI/CD component from the pipeline's own commit, as GitLab documents
   # for testing a component in its project: it is included exactly as other
   # projects include it, its inputs checked against its spec.
@@ -133,7 +133,9 @@ ci-scripts:
 
 # The jobs from here to test-component are this project's checks beside the
 # flow's. Each runs the mise task of its name (mise.toml) when the flow's
-# checks run.
+# checks run. Their tests have time limits, so each extends the flow's
+# `.timed-tests` and reserves every processor the runner lets it use, like the
+# flow's own `test` (the flow's README, "The size of a job").
 
 # The tests that publish to real registries on the runner, Verdaccio and
 # cargo-http-registry, which the task installs.
@@ -141,6 +143,7 @@ test-registries:
   extends:
     - .rust-check
     - .kache
+    - .timed-tests
     - .ecosystem-tools
   script:
     - mise run test-registries
@@ -155,6 +158,7 @@ test-maven:
   extends:
     - .rust-check
     - .kache
+    - .timed-tests
   variables:
     JDK_VERSION: 25.0.5+8
     JDK_SHA256: 68982529869257d0ee6b824ec5aa270ff8b118bb438670da0b97ebdab178d7fb
@@ -197,6 +201,7 @@ test-git:
   extends:
     - .rust-check
     - .kache
+    - .timed-tests
     - .ecosystem-tools
   cache:
     # The built git, kept across job images: the script builds it again when
@@ -227,6 +232,7 @@ test-component:
   extends:
     - .rust-check
     - .kache
+    - .timed-tests
   script:
     - mise run test-component
 
